@@ -1,0 +1,17 @@
+16
+mq_1m1q
+mq_2m1q
+mq_2m2q
+mq_3m1q
+mq_factor2
+mq_var2
+mq_var3
+mq_twofactor_var3
+mq_missing
+mq_ragged
+mq_white_errors
+mq_white_errors_missing
+mq_no_quarterly
+mq_no_quarterly_white
+mq_known_init
+mq_known_multi
