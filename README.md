@@ -4,7 +4,8 @@
 Python [statsmodels](https://www.statsmodels.org/) in Fortran. It provides
 array-based routines for estimation, inference, diagnostics and forecasting.
 This is an independent project with partial coverage of statsmodels; it is not
-endorsed by the statsmodels authors.
+endorsed by the statsmodels authors. Code was written by ChatGPT with
+Extra High thinking effort.
 
 The library uses portable Fortran numerical routines, including bundled
 [SciFort](https://github.com/Beliavsky/scifort) components. It requires no
