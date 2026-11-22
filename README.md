@@ -2340,6 +2340,13 @@ See **[new functionality, APIs and testing](docs/CONTINUATION_2026-11-12.md)**.
 ## Build and test
 
 Requires a Fortran 2008 compiler (tested with GNU Fortran) and `fpm`.
+The FPM tests also use a C compiler for the platform runtime helper below.
+
+On Windows GNU builds with a static Fortran runtime, the FPM tests also link
+`test/windows_locale.c`. This test-only adapter copies CRT locale query strings
+before a subsequent locale change can invalidate them. It prevents intermittent
+crashes in libgfortran's locale restoration during fixture input. It does not
+change the statistical calculations or the library's public interface.
 
 ```sh
 fpm build
