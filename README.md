@@ -11,7 +11,7 @@ See `docs/CONTINUATION_0.199.0.md` for conventions and limitations.
 
 **v0.198.0:** Non-MLE innovations estimation for successive moving-average orders (`innovations`).
 
-New `statsmodels_innovations_mle.f90` implements `innovations_mle` and
+New `innovations_mle.f90` implements `innovations_mle` and
 `arma_innovations_exact`, using exact Gaussian innovations and
 reflection-coefficient-constrained ARMA optimization. Supports nonseasonal
 ARMA(p,q) and optional first/second differencing. The included 96
@@ -726,7 +726,7 @@ covariance, distance correlation, distance variance, the six-value
 `distance_covariance_test`. All four combinations of vector/matrix
 arguments are supported; observations occupy rows. The optional seeded
 Park–Miller shuffle makes permutation tests reproducible without new
-dependencies. The compilation of `statsmodels_count_restricted.f90` has also
+dependencies. The compilation of `count_restricted.f90` has also
 been made compatible with stricter GNU Fortran compilers by explicitly
 forwarding its nested likelihood callback. The portable manifest no longer
 links external BLAS/LAPACK libraries; a full-library link without them passed.
@@ -2339,6 +2339,10 @@ See **[new functionality, APIs and testing](docs/CONTINUATION_2026-11-12.md)**.
 
 ## Build and test
 
+Source filenames omit the package prefix: for example, `src/theta.f90`
+declares `module statsmodels_theta`. Module names retain the prefix, and
+`src/statsmodels.f90` remains the umbrella module.
+
 Requires a Fortran 2008 compiler (tested with GNU Fortran) and `fpm`.
 The FPM tests also use a C compiler for the platform runtime helper below.
 
@@ -2904,7 +2908,7 @@ Run `bash tools/verify_qif_gfortran.sh`; see `example/qif_example.f90` and
 
 ## Categorical generalized estimating equations (v0.125.0)
 
-`src/statsmodels_categorical_gee.f90` implements `ordinal_gee_fit` and
+`src/categorical_gee.f90` implements `ordinal_gee_fit` and
 `nominal_gee_fit` under independent working correlation, with cluster-robust
 standard errors, model-based covariance, and category-probability predictions.
 Ordinal GEE adds its own cutpoint intercepts; do not add a constant to `x`.
