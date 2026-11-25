@@ -4,7 +4,7 @@ These notes preserve the previous README as a record of development. The
 numbered labels identify local ZIP archive snapshots used during development;
 they are not published GitHub releases or downloads. You do not need those
 archives to build or use this repository. References to numbered files under
-docs/ and 	ools/ use the same historical naming scheme; some supporting
+`docs/` and `tools/` use the same historical naming scheme; some supporting
 files mentioned here have not been published in this repository.
 
 Build instructions, verification results, limitations and plans below describe
@@ -15,212 +15,356 @@ setup and usage, see the [README](README.md).
 
 ## v0.228.0: Maximum-likelihood one-step influence
 
-Added `statsmodels_mle_influence`, implementing generic score/Hessian
-one-step deletion diagnostics for likelihood models. Unlike the earlier
-GLM-specific implementation, it accepts arbitrary observation scores,
-information, covariance and optional response derivatives. Forty-eight
-Python statsmodels reference scenarios pass 61,696 comparisons, including
-Leverage, Cook's distance, DFBETAS and predicted-mean influence.
-See `docs/CONTINUATION_0.228.0.md`.
+`mle_influence` translates the general score-based
+one-step diagnostics in `statsmodels.stats.outliers_influence.MLEInfluence`,
+using observation-level scores and an observed information matrix. It
+provides approximate deleted-observation coefficient changes, DFBETAS,
+Cook's distance, generalized leverage, studentized and score residuals,
+and fitted-mean influence. The Fortran numerical test passed **48 datasets
+and 61,696 comparisons** against Python statsmodels 0.14.6, including
+Logit, Probit, Poisson and binomial GLM models. See
+`docs/CONTINUATION_0.228.0.md` and `docs/BUILD_VERIFICATION_0.228.0.md`.
 
 ## v0.227.0: ARMAX regression with iterative feasible GLS
 
-Added `statsmodels_armax_gls`, a stationary, nonseasonal ARMAX estimator
-based on alternating regression and ARMA-error estimation. It supports
-Yule-Walker and Burg AR estimators, MA innovations, Hannan-Rissanen ARMA,
-and exact Gaussian innovations MLE. The GLS step is calculated by full
-Toeplitz covariance whitening, equivalent to statsmodels' innovations
-whitening for stationary models, but less scalable for very large samples.
-Reference data includes one-, two- and three-step iterations, intermediate
-parameters, fitted values, residuals, and parameter covariances. See
-`docs/CONTINUATION_0.227.0.md`.
+`armax_gls_fit` implements iterative feasible GLS for
+regression with stationary ARMA errors (`statsmodels.tsa.arima.estimators.gls`).
+It alternates ARMA estimation and GLS using the full stationary Toeplitz
+covariance, with five ARMA estimator choices, coefficient histories,
+innovation variances and out-of-sample regression-mean prediction. Its
+58 deterministic statsmodels 0.14.6 reference systems passed 6,661 scalar
+comparisons before the final build. See `docs/CONTINUATION_0.227.0.md`.
 
 ## v0.226.0: Heteroskedastic feasible GLS
 
-Added `statsmodels_feasible_gls`: iterated weighted least squares with a
-separate variance regression, an identity or log variance link, and optional
-starting weights. Unlike GLS with a supplied covariance, this method learns
-the observation-level heteroskedasticity. Forty-eight reference scenarios
-reproduce Python statsmodels GLSHet estimates and histories. Strictly positive
-fitted variances are required; invalid predictions cause an explicit failure.
-See `docs/CONTINUATION_0.226.0.md`.
+`feasible_gls_fit` implements heteroskedasticity-modelled
+feasible GLS from `statsmodels.regression.feasible_gls.GLSHet`. It estimates
+observation variances through a separate auxiliary regression and iterates
+weighted least squares. Supports identity/log links, initial observation
+weights, one-step or multi-step FGLS, prediction and parameter histories.
+The 48 deterministic Python statsmodels reference cases pass 12,080 numerical
+comparisons. See `docs/CONTINUATION_0.226.0.md` and
+`docs/BUILD_VERIFICATION_0.226.0.md`.
 
 ## v0.225.0: Simultaneous-equations 2SLS
 
-Adds `statsmodels_sem2sls` with equation-specific instrumented covariate
-columns, a common first-stage instrument matrix, and separate second-stage OLS
-fits. A 48-case Python `statsmodels.sandbox.sysreg.Sem2SLS` reference suite
-covers variable equation sizes, correlated structural disturbances, singular-
-instrument validation, and differences between projected and structural
-residuals. Conventional IV covariance is only reported when the untouched
-regressors lie in the instrument space. See `docs/CONTINUATION_0.225.0.md`.
+`sem2sls_fit` translates the simultaneous-equations
+**two-stage least-squares** algorithm in `statsmodels.sandbox.sysreg.Sem2SLS`.
+Each equation can have its own active regressors and designated endogenous
+columns, with a common instrument matrix. It reports projected first stages,
+structural fitted values, residuals, equation coefficients, and carefully
+separated second-stage and conventional IV covariance estimates. The 48
+reproducible Python statsmodels reference systems pass 94,932 numerical
+comparisons. See `docs/CONTINUATION_0.225.0.md` and
+`docs/BUILD_VERIFICATION_0.225.0.md`.
 
 ## v0.224.0: Autoregressive working correlation for GEE
 
-Adds `statsmodels_gee_ar1` with cluster-specific AR(1) precision, grid-based
-lag-one Pearson correlation moment updates, robust cluster sandwich and naive
-covariance inference. It implements Gaussian identity, binomial logit, and
-Poisson log links with offsets and public `gee_results` prediction. The
-Python statsmodels 0.14.6 reference suite contains 60 distinct datasets,
-including interleaved/unequal-sized groups and negative working correlation.
-See `docs/CONTINUATION_0.224.0.md`.
+`gee_ar1_fit` estimates Gaussian, binomial-logit, and
+Poisson-log generalized estimating equations using a **grid-based AR(1)
+working correlation**. It computes autoregressive dependence from Pearson
+residuals, uses an O(n) tridiagonal precision matrix within each cluster, and
+reports robust sandwich as well as model-based covariance, fitted means, and
+predictions. The 60 deterministic Python statsmodels 0.14.6 reference datasets
+include negative association, offsets, and interleaved clusters. See
+`docs/CONTINUATION_0.224.0.md` and `docs/BUILD_VERIFICATION_0.224.0.md`.
 
 ## v0.223.0: Bivariate extreme-value copula families
 
-Adds `statsmodels_extreme_value_copula` for the asymmetric logistic
-(Tawn), Huesler-Reiss, and asymmetric mixed Pickands functions.
-The implementation includes analytical densities, derivatives, conditional
-CDFs, upper-tail dependence, and bivariate pseudo-MLE for two families.
-Numerical checks pass 72 independent Python reference cases, 30,035
-pointwise comparisons, and six optimized pseudo-MLE fits. Numerical
-cancellation in the Huesler-Reiss tail was eliminated through exact
-conditional-density identities. See `docs/CONTINUATION_0.223.0.md`.
+Bivariate extreme-value copulas: Tawn's asymmetric
+logistic, Huesler-Reiss, and Tawn's asymmetric mixed models. The independent
+Fortran module supplies Pickands dependence functions and their analytic
+first/second derivatives, CDF/PDF/log-PDF, conditional distributions,
+upper-tail dependence, and pseudo-maximum-likelihood estimation for
+asymmetric logistic and Huesler-Reiss models. It passes 72 deterministic
+reference-model cases (30,035 numerical comparisons) and six pseudo-MLE
+cases. See `docs/CONTINUATION_0.223.0.md` and
+`docs/BUILD_VERIFICATION_0.223.0.md`.
 
 ## v0.222.0: GLM influence diagnostics
 
-Implements `statsmodels_glm_influence` with case-deletion coefficient
-changes, standardized residuals, generalized leverage and Cook distance
-for six canonical and noncanonical GLM family/link pairs. Verification:
-72 reference datasets and 100,296 comparisons against Python statsmodels
-0.14.6. No external runtime dependency; uses existing SciFort helpers.
+`glm_influence` implements GLM case-deletion
+diagnostics for Gaussian, binomial-logit, Poisson-log, Gamma-log,
+inverse-Gaussian-log, and Tweedie-log models. Includes leverage, studentized
+residuals, Cook distance, parameter changes, DFBETAS, and scaled mean
+prediction changes. It passes 72 Python statsmodels 0.14.6 reference
+datasets. See `docs/CONTINUATION_0.222.0.md` and
+`docs/BUILD_VERIFICATION_0.222.0.md`.
 
 ## v0.221.0: Standalone robust scale estimators
 
-Adds normalized MAD and interquartile scale, Qn using pairwise absolute
-differences, Huber's Proposal 2 joint location/scale and Huber's separate
-residual-scale iteration. All 80 Python statsmodels 0.14.6 reference cases
-passed (641 scalar comparisons). See `docs/CONTINUATION_0.221.0.md`.
+Standalone robust scale estimation from
+`statsmodels.robust.scale`: `robust_mad`, `robust_iqr`, `qn_scale`,
+`huber_proposal2` (joint location and scale) and `huber_scale_fit`
+(residual scale for IRLS). The 80 deterministic reference datasets
+match statsmodels 0.14.6, including fixed-location Huber fits and
+variable tuning constants. See `docs/CONTINUATION_0.221.0.md` and
+`docs/BUILD_VERIFICATION_0.221.0.md`.
 
 ## v0.220.0: Kaplan-Meier weighted nonparametric regression
 
-Adds independent local-linear and local-constant censored kernel regression
-with Gaussian continuous kernels, leave-one-out CV, automatic bandwidth
-selection and analytic local slopes. The local-linear case passes 48 Python
-statsmodels 0.14.6 reference datasets and 4,763 scalar comparisons. See
-`docs/CONTINUATION_0.220.0.md`.
+`censored_kernel_fit` implements Kaplan-Meier
+reweighted local-linear and local-constant kernel regression for censored
+responses, with Gaussian-product kernels, one or more continuous regressors,
+local slopes, leave-one-out CV, and automatic cross-validated bandwidths.
+The multidimensional local-linear model matches `KernelCensoredReg` in
+statsmodels 0.14.6 across 48 reference datasets. The legacy Python class
+has a one-predictor shape issue; the Fortran interface supports one-dimensional
+inputs. See `docs/CONTINUATION_0.220.0.md` and
+`docs/BUILD_VERIFICATION_0.220.0.md`.
 
 ## v0.219.0: Durbin–Levinson and Yule–Walker AR estimation
 
-Adds `statsmodels_ar_moment_estimators`, a direct sample-autocovariance
-recursion for every AR order, with adjusted covariance and mean options,
-innovations variance paths, fitted values and forecasts. A standalone
-Yule–Walker interface reuses the identical moment equations. All 160
-statsmodels 0.14.6 reference cases pass (35,971 comparisons). See
-`docs/CONTINUATION_0.219.0.md`.
+`durbin_levinson_ar_fit` adds AR coefficient and
+innovation-variance estimates for every order from zero to p; the associated
+`yule_walker_ar_fit` exposes standalone moment-based AR(p) estimation.
+Both support adjusted/unadjusted autocovariances, optional demeaning,
+intermediate coefficients and forecasts. The new methods pass 160
+statsmodels reference cases. See `docs/CONTINUATION_0.219.0.md` and
+`docs/BUILD_VERIFICATION_0.219.0.md`.
 
 ## v0.218.0: Burg autoregressive estimator
 
-Adds `statsmodels_burg_ar`, converting the existing Burg PACF calculations
-into AR(p) coefficients and innovation variance via the step-up recursion.
-Includes fitted values, conditional forecasts, zero-order semantics,
-96 Python statsmodels reference cases, and 19,500 scalar comparisons. See
-`docs/CONTINUATION_0.218.0.md`.
+`burg_ar_fit` and `burg_ar` add Burg's AR(p)
+parameter estimation, converting the already supported Burg partial
+autocorrelations into autoregressive coefficients. Includes innovation
+variance, mean treatment, fitted values, conditional forecasts, and numerical
+reference tests against statsmodels 0.14.6. See
+`docs/CONTINUATION_0.218.0.md` and `docs/BUILD_VERIFICATION_0.218.0.md`.
 
 ## v0.217.0: Fixed-dispersion NB2 generalized linear models
 
-Adds `statsmodels_glm_negative_binomial`, an independent Fortran
-implementation of the fixed-alpha negative-binomial GLM with a log link.
-It includes weighted IRLS, optional offsets/exposures, likelihood and
-inference, and zero-count probability predictions. The new test passes 48
-reference cases with 12,517 scalar numerical comparisons. See
-`docs/CONTINUATION_0.217.0.md`.
+`glm_negative_binomial_log` adds a fixed-alpha NB2
+negative-binomial generalized linear model, with log link, offsets, exposures,
+frequency/analytic weights, Fisher-scoring/IRLS, coefficient inference,
+likelihood, deviance and mean/zero-count predictions. This differs from
+maximum-likelihood discrete NB regression that estimates alpha. See
+`docs/CONTINUATION_0.217.0.md` and `docs/BUILD_VERIFICATION_0.217.0.md`.
 
 ## v0.216.0: Mean-field variational Bayesian mixed models
 
-Adds `statsmodels_bayes_mixed_glm_vb`, providing independent Gaussian
-variational posterior approximations for the binomial and Poisson models in
-`statsmodels.genmod.bayes_mixed_glm`. It estimates fixed coefficients, random
-effect realizations, and shared log-standard-deviation classes with a BFGS
-optimizer and analytic ELBO gradients. The 12 numerical reference datasets
-passed with maximum fitted-parameter differences of 1.79e-6. See
-`docs/CONTINUATION_0.216.0.md`.
+Mean-field variational Bayes (`fit_vb`) for
+binomial and Poisson Bayesian generalized linear mixed models, with fixed
+and random effects, multiple log-variance classes, posterior means and SDs,
+ELBO optimization, analytic gradients, and posterior predictions. See
+`docs/CONTINUATION_0.216.0.md` and `docs/BUILD_VERIFICATION_0.216.0.md`.
 
 ## v0.215.0: Three power-variance generalized linear models
 
-Added Gamma and inverse-Gaussian log-link likelihood GLMs and a
-compound-Poisson-range Tweedie log-link quasi-GLM, all with Fisher scoring,
-Pearson dispersion and information-based inference, offsets, exposures,
-nonnegative-data validation and model-based variance predictions. The 54
-Python statsmodels 0.14.6 reference cases passed 25,266 numerical comparisons.
-See `docs/CONTINUATION_0.215.0.md`.
+`glm_gamma_log`, `glm_inverse_gaussian_log` and
+`glm_tweedie_log` add three power-variance GLM families with log links,
+IRLS estimation, Pearson dispersion, standard errors, offsets/exposures,
+and mean/variance predictions. `glm_tweedie_log` fits quasi-likelihood
+models with `1 < var_power < 2` and exact-zero responses. See
+`docs/CONTINUATION_0.215.0.md` and `docs/BUILD_VERIFICATION_0.215.0.md`.
 
 ## v0.214.0: Zero-inflated generalized-Poisson regression
 
-Introduces the GP-1/GP-2 zero-inflated regression estimator with analytic
-mixture likelihood derivatives, Hessian-based inference, logit inflation,
-offsets, exposures and count probability prediction. The 18 simulated
-reference datasets pass 108,879 numerical checks against statsmodels and
-independent SciPy differentiation. See `docs/CONTINUATION_0.214.0.md`.
+`zero_inflated_generalized_poisson_fit`
+implements maximum-likelihood ZIGP-1/ZIGP-2 regression with logit zero
+inflation, analytic score and information, offsets, exposures, standard errors
+and count probability predictions. See `docs/CONTINUATION_0.214.0.md`
+and `docs/BUILD_VERIFICATION_0.214.0.md`.
 
 ## v0.213.0: Elastic-net regression
 
-Adds Gaussian, binomial, and Poisson LASSO/ridge/elastic-net fitting with
-per-coefficient penalties. See `docs/CONTINUATION_0.213.0.md`.
+`elastic_net_fit` translates the
+`statsmodels.base.elastic_net.fit_elasticnet` penalized likelihood for
+Gaussian, binomial and Poisson regression, including per-coefficient penalties,
+LASSO/ridge mixtures, offsets and exposures. See
+`docs/CONTINUATION_0.213.0.md` for examples and verification.
 
 ## v0.212.0: Nonlinear least-squares regression
 
-Adds callback-driven `statsmodels_nonlinear_ls` for unconstrained nonlinear
-regression, with analytical or numerical Jacobians, optional precision
-weights, LM optimization, covariance and coefficient inference. All 48
-numerical datasets and 9,432 comparisons pass against independent SciPy
-references, including statsmodels-optimizer parameter cross-checks. See
-`docs/CONTINUATION_0.212.0.md`.
+`statsmodels_nonlinear_ls` introduces **callback-driven nonlinear
+least-squares regression**, translating the optimization method in
+`statsmodels.miscmodels.nonlinls.NonlinearLS`. It supports optional analytic
+Jacobians or five-point finite differences, precision-weighted fitting,
+Levenberg–Marquardt optimization, parameter standard errors and predictions.
+
+```fortran
+use statsmodels, only : nonlinear_ls_fit, nonlinear_ls_results
+type(nonlinear_ls_results) :: fit
+! prediction is a user-supplied procedure: prediction(X,theta,fitted)
+fit = nonlinear_ls_fit(y, X, prediction, [1.0_dp, 0.5_dp, 0.0_dp])
+if (fit%status /= 0) error stop trim(fit%message)
+print *, fit%params, fit%bse
+```
+
+The 48 numerical reference cases pass 9,432 scalar comparisons against
+SciPy; unweighted parameter estimates are also checked against the legacy
+statsmodels nonlinear least-squares optimizer. See
+[v0.212.0 continuation notes](docs/CONTINUATION_0.212.0.md) and
+[build verification](docs/BUILD_VERIFICATION_0.212.0.md).
 
 ## v0.211.0: Left-truncated generalized-Poisson regression
 
-Implements independent GP-1/GP-2 `TruncatedLFGeneralizedPoisson` regression
-with conditional maximum likelihood for `Y>t`, negative or positive admissible
-raw dispersion, analytic score/information, conditional moments and PMF
-predictions. The 24 deterministic suites include underdispersed cases and
-73,743 numerical comparisons. See `docs/CONTINUATION_0.211.0.md`.
+`statsmodels_truncated_generalized_poisson` translates **left-truncated
+GP-1/GP-2 regression** (`statsmodels.discrete.truncated_model.TruncatedLFGeneralizedPoisson`).
+It fits log-mean coefficients and the raw generalized-Poisson dispersion by
+maximum likelihood conditional on a count exceeding an integer truncation
+threshold. It also provides analytic scores, observed Hessians, standard
+errors, offsets/exposures, conditional means, variances and count probabilities.
+
+```fortran
+use statsmodels, only : truncated_generalized_poisson_fit, &
+    truncated_generalized_poisson_results
+type(truncated_generalized_poisson_results) :: fit
+! y(n)>truncation, X(n,k) includes an intercept if wanted.
+fit = truncated_generalized_poisson_fit(y, X, p=2, truncation=0)
+if (fit%status /= 0) error stop trim(fit%message)
+print *, fit%params, fit%bse, fit%predict(X)
+```
+
+In statsmodels 0.14.6 the truncated GP-2 gradient is incorrect; verification
+therefore uses the statsmodels log likelihood and independent derivatives,
+including finite-difference cross-checks. This was fixed in statsmodels 0.15.1.
+See [v0.211.0 continuation notes](docs/CONTINUATION_0.211.0.md) and
+[build verification](docs/BUILD_VERIFICATION_0.211.0.md).
 
 ## v0.210.0: Generalized-Poisson regression
 
-Adds GP-1 and GP-2 likelihood regression with dispersion, exact observed
-information and count prediction. See `docs/CONTINUATION_0.210.0.md`.
+`statsmodels_generalized_poisson` adds **GP-1 and GP-2 generalized-Poisson
+regression** (`statsmodels.discrete.discrete_model.GeneralizedPoisson`),
+with jointly estimated log-mean coefficients and dispersion, analytic score
+and observed information, maximum-likelihood standard errors, offsets,
+exposures, and mean/variance/count-PMF prediction. Both overdispersed and
+admissible underdispersed likelihoods are supported.
+
+```fortran
+use statsmodels, only : generalized_poisson_fit, generalized_poisson_results
+type(generalized_poisson_results) :: fit
+! y(n) is nonnegative integer; X(n,k) includes an intercept if desired.
+fit = generalized_poisson_fit(y, X, p=2)
+if (fit%status /= 0) error stop trim(fit%message)
+print *, fit%params, fit%bse
+```
+
+See [v0.210.0 continuation notes](docs/CONTINUATION_0.210.0.md) for the
+likelihood, public API, limits, tests, and reproduction commands.
 
 ## v0.209.0: Treatment effect estimation
 
-Adds `statsmodels_treatment_effects` covering five binary treatment-effect
-point estimators (IPW, RA, AIPW, AIPW-WLS, and IPW-RA), full/treated/control
-targets as supported, and optionally fitted logistic propensity scores.
-The design reuses OLS, WLS and binomial GLM, with no new external dependency.
-See `docs/CONTINUATION_0.209.0.md`. Joint-GMM standard errors are deferred.
+`statsmodels_treatment_effects` translates five **binary-treatment causal
+point estimators** from `statsmodels.treatment.treatment_effects`:
+normalized inverse-probability weighting (IPW), regression adjustment (RA),
+augmented IPW (AIPW), AIPW with weighted outcome regressions, and IPW-weighted
+regression adjustment. Use provided propensity scores or fit a binomial-logit
+propensity model with the existing Fortran GLM implementation. Where supported,
+request ATE, ATT, or ATU.
+
+```fortran
+use statsmodels, only : teffects_fit, treatment_effects_results
+type(treatment_effects_results) :: fit
+! y(n), X(n,k), binary treatment(n), Z(n,q) include intercepts as needed
+fit = teffects_fit(y, X, treatment, 'aipw', propensity_exog=Z)
+if (fit%status /= 0) error stop trim(fit%message)
+print *, fit%ate, fit%pom0, fit%pom1
+```
+
+The current translation returns **point estimates only**; it does not yet
+implement statsmodels' joint-GMM inference or demonstrate that causal
+identification assumptions hold. See
+[v0.209.0 continuation notes](docs/CONTINUATION_0.209.0.md) for estimator
+formulas, API, verification, and limitations.
 
 ## v0.208.0: Seemingly unrelated regression (SUR)
 
-Adds independent multivariate GLS estimation for systems of multiple
-regression equations with correlated disturbances, supporting known SPD
-covariance, two-step and iterated feasible GLS, heterogeneous equation
-regressors, joint coefficient covariance and likelihood, and prediction.
-42 numerical reference systems pass 12,889 comparisons against NumPy
-normal equations, including stacked statsmodels.GLS cross-checks. See
-`docs/CONTINUATION_0.208.0.md`.
+`statsmodels_sur` implements **seemingly unrelated regression (SUR)**,
+corresponding to `statsmodels.sandbox.sysreg.SUR`. It jointly estimates
+multiple linear regression equations with correlated errors, even when the
+equations have different regressors. Known-covariance GLS, two-step feasible
+GLS, and iterated feasible GLS are supported with coefficient covariance,
+likelihood and prediction.
+
+```fortran
+use statsmodels, only : sur_fit, sur_results
+type(sur_results) :: fit
+! y(n,m), X(n,kmax,m); active design counts for the m equations
+fit = sur_fit(y, X, [2,3], iterative=.true.)
+if (fit%status /= 0) error stop trim(fit%message)
+print *, fit%params, fit%bse, fit%sigma
+print *, fit%predict(Xnew)
+```
+
+See [v0.208.0 continuation notes](docs/CONTINUATION_0.208.0.md) for the
+input layout, derivation, numerical reference tests and limitations.
 
 ## v0.207.0: Left-truncated negative-binomial P regression
 
-Adds `statsmodels_truncated_negbin` for Python statsmodels
-`TruncatedLFNegativeBinomialP`, including NB-1 and NB-2, maximum-likelihood
-regression with positive fitted dispersion, score/information inference,
-offsets and exposures, and count predictions conditioned on Y exceeding the
-truncation cutoff. Independent reference tests cover 36 datasets and 99,387
-comparisons. See `docs/CONTINUATION_0.207.0.md`.
+`statsmodels_truncated_negbin` implements the regression model
+`statsmodels.discrete.truncated_model.TruncatedLFNegativeBinomialP` for
+**overdispersed integer counts observed above a truncation cutoff**.
+It supports both NB-1 (`p=1`) and NB-2 (`p=2`), jointly estimates regression
+coefficients and positive dispersion, and reports observed-information MLE
+uncertainty. It includes optional offsets/exposures, intercept insertion,
+conditional means, variances and count probabilities. No new external
+library or runtime dependency is required.
+
+```fortran
+use statsmodels, only : truncated_negbin_fit, truncated_negbin_results
+type(truncated_negbin_results) :: fit
+! Integer y(:), real(dp) X(:,:), y(i) > truncation.
+fit = truncated_negbin_fit(y, X, p=2, truncation=1, &
+                           exposure=exposure, add_intercept=.true.)
+if (fit%status /= 0) error stop 'Truncated NB-P estimation failed'
+print *, fit%params, fit%bse, fit%alpha, fit%llf
+print *, fit%predict(Xnew)
+```
+
+See [v0.207.0 continuation notes](docs/CONTINUATION_0.207.0.md) for
+parameterization, verification, API details and limitations.
 
 ## v0.206.0: Left-truncated Poisson regression
 
-Adds `statsmodels_truncated_poisson`, corresponding to Python statsmodels
-`TruncatedLFPoisson`, with Poisson log-tail likelihood, analytic gradient and
-information, maximum-likelihood inference, offsets and exposures, and
-conditional count predictions. Numerical reference fixtures cover 48 models,
-including several positive left-truncation thresholds. See
-`docs/CONTINUATION_0.206.0.md`.
+`statsmodels_truncated_poisson` implements
+`statsmodels.discrete.truncated_model.TruncatedLFPoisson`: log-link Poisson
+regression for count outcomes observed only above an integer truncation
+threshold. The independently implemented likelihood supports optional offsets,
+positive exposures, an automatic intercept, analytic score and information,
+maximum-likelihood estimation, coefficient inference, and conditional
+mean/variance/probability prediction.
+
+```fortran
+use statsmodels, only : truncated_poisson_fit, truncated_poisson_results
+type(truncated_poisson_results) :: fit
+! y(n) is integer and each y(i) is greater than truncation.
+fit = truncated_poisson_fit(y, X, truncation=1, exposure=exposure, &
+                            add_intercept=.true.)
+if (fit%status /= 0) error stop 'Truncated Poisson fit failed'
+print *, fit%params, fit%bse, fit%llf, fit%aic
+print *, fit%predict(Xnew)
+```
+
+See [v0.206.0 continuation notes](docs/CONTINUATION_0.206.0.md) for
+model equations, the full API, reference tests, and current limitations.
 
 ## v0.205.0: Unconditional multinomial logistic regression
 
-Adds `statsmodels_mnlogit` with an independent implementation of Python
-`MNLogit`, including stable softmax probabilities, Newton MLE, covariance
-inference and direct score/information evaluation. 60 Python reference data
-sets pass. See `docs/CONTINUATION_0.205.0.md`.
+`statsmodels_mnlogit` implements the unconditional multinomial logistic
+regression model `statsmodels.discrete.discrete_model.MNLogit` with an unordered
+categorical response. The model uses stable softmax probabilities, a damped
+Newton maximum-likelihood optimizer, analytic score/Fisher information,
+coefficient inference, and out-of-sample category probabilities.
+It complements the existing **conditional** multinomial logit and nominal GEE
+estimators; it is not a replacement for either one.
+
+The response labels must be integers `0, 1, ..., J-1`, with every category
+represented; category 0 is the reference. Model coefficients have shape
+`(nregressors, J-1)`, matching statsmodels conventions. For example:
+
+```fortran
+use statsmodels, only : mnlogit_fit, mnlogit_results
+type(mnlogit_results) :: fit
+! y(n) holds integer outcome labels; X(n,k) contains numeric regressors
+fit = mnlogit_fit(y, X, add_intercept=.true.)
+if (fit%status /= 0) error stop 'Multinomial MLE failed'
+print *, fit%params, fit%bse, fit%llf, fit%aic
+print *, fit%predict(Xnew)
+```
+
+See [v0.205.0 continuation notes](docs/CONTINUATION_0.205.0.md) for the
+public API, comparison fixtures, numerical limitations, and verification.
 
 ## v0.203.0: Beta regression with mean and precision predictors
 
@@ -229,6 +373,29 @@ model with logit/log links, analytically differentiated beta likelihood,
 maximum-likelihood optimization, observed-information inference, and prediction.
 80 Python reference datasets and 50,742 comparisons pass; complete Fortran
 compilation checks pass. See `docs/CONTINUATION_0.203.0.md`.
+
+## v0.202.0: Full-covariance generalized least squares
+
+The `statsmodels` umbrella module now exports `gls_fit`, `gls`, and `gls_results`.
+Unlike weighted least squares, GLS accepts a **full symmetric positive definite
+observation covariance matrix**, including off-diagonal covariances. Variances
+can also be passed as a diagonal vector or scalar; omitting the covariance
+uses the identity matrix. Standard errors, t/F inference, and the concentrated
+Gaussian log likelihood follow Python statsmodels 0.14.6.
+
+```fortran
+use statsmodels, only : gls_fit, gls_results
+type(gls_results) :: fit
+! y(n), x(n,k), sigma(n,n) with n>k
+fit = gls_fit(y, x, sigma, add_intercept=.true.)
+if (fit%status /= 0) error stop 'GLS fit failed'
+print *, fit%params, fit%bse, fit%llf
+```
+
+The implementation is dependency-free beyond the existing bundled numerical
+modules and was checked against 220 Python statsmodels reference cases.
+Run `fpm test --target test_gls` and `fpm run --example gls_example`.
+See [v0.202.0 notes](docs/CONTINUATION_0.202.0.md) for details.
 
 ## v0.197.0: Innovations-based ARMA/ARIMA maximum likelihood
 
@@ -3227,23 +3394,55 @@ Run `python tools/verify_hannan_rissanen_gfortran.py --all` for reproducible tes
 
 ## v0.200.0 (2026-11-23) — grouped ProcessMLE and exact GP covariance adaptation
 
-Added a grouped nonstationary Gaussian process regression likelihood, analytic
-score, BFGS maximum likelihood fit, standard errors and predictors; generated
-170 Python statsmodels comparison fixtures and five fit cases. Added a portable
-exact-GP utility supporting derivative observations and full observation-noise
-covariance, including covariance/derivative formulas adapted from the Apache-2.0
-`ots22/gpf` repository, plus 65 independent NumPy reference cases. Credited
-`gpf` and the MIT `fortgp` reference project in third-party notices.
-Detailed coverage and tests: `docs/CONTINUATION_0.200.0.md`.
+The statsmodels-like `ProcessMLE` model is available through
+`process_mle_fit`, `process_mle_loglike`, `process_mle_score`, and
+`process_gaussian_covariance`. It jointly fits linear mean parameters and
+covariate-dependent, log-linked scale/smoothness and optional measurement-noise
+parameters with nonstationary Gaussian within-group covariance. Independent
+groups can be presented in arbitrary observation order. The analytic score,
+BFGS estimation, and observed-information standard errors are included.
+
+Also provided is `gp_exact_fit` / `gp_exact_results%predict`, a fixed-parameter
+exact Gaussian-process utility with a squared-exponential kernel,
+multidimensional coordinates, optional derivative observations, arbitrary
+symmetric positive-semidefinite observation-noise covariance, posterior mean,
+and joint latent and noisy predictive covariances. This utility implements a
+model beyond Python statsmodels' `ProcessMLE` and does not substitute for its
+nonstationary grouped model. Its kernel and coordinate-derivative formulas
+were adapted from the Apache-2.0-licensed [gpf](https://github.com/ots22/gpf),
+with attribution and license retained; see `THIRD_PARTY_NOTICES.md`. The
+[fortgp](https://github.com/lazy-fortran/fortgp) project informed the API,
+without copying its source or adding its dependencies.
+
+Use `fpm run --example process_gp_example` for a small runnable demonstration.
+For independent reference verification with GNU Fortran (without fpm), run:
+
+```text
+python tools/verify_process_regression_gfortran.py
+```
+
+Detailed coverage, numerical tests, and limitations are in
+`docs/CONTINUATION_0.200.0.md`.
+
+The main project is MIT-licensed, except where identified third-party source
+components retain their own licenses. In particular, the adapted RBF covariance
+algorithms in `src/gp_exact.f90` retain Apache-2.0 attribution and license.
 
 ## v0.201.0 (2026-11-23) — sparse projected-process DTC and FITC GPs
 
-Added `statsmodels_gp_projected` with diagonal independent observation noise,
-arbitrary inducing locations, anisotropic RBF covariance, derivative inputs,
-full joint predictive covariance, DTC and FITC covariance approximations,
-and an independently checked Gaussian log marginal likelihood. Source is
-attributed to Apache-2.0 `ots22/gpf`; FITC is a new extension. Detailed
-coverage, tests and limitations: `docs/CONTINUATION_0.201.0.md`.
+The `statsmodels` module exports `gp_projected_fit` and `gp_projected_results`.
+The DTC (`method='dtc'`) and FITC (`method='fitc'`) approximate Gaussian
+processes use a small set of inducing points to avoid a dense `n x n` training
+covariance. The new module supports multiple input dimensions, value/derivative
+observations, nonuniform positive diagonal measurement-noise variances, normalized
+log marginal likelihoods and posterior full covariance matrices. These are
+**supplementary GP algorithms**, not direct methods of Python statsmodels.
+
+Run `fpm run --example gp_projected_example`. For a complete explanation,
+mathematical formulas, limitations and numerical tests, see
+[`docs/CONTINUATION_0.201.0.md`](docs/CONTINUATION_0.201.0.md). The DTC
+implementation adapts the projected-process approach from `ots22/gpf`
+(Apache-2.0), and FITC extends it; required notices are retained.
 
 ## v0.210.0 (2026-11-23) — GP-1/GP-2 generalized-Poisson regression
 
