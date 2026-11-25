@@ -1,6 +1,9 @@
 ! SPDX-License-Identifier: MIT
 ! Selected univariate time-series tools inspired by statsmodels.tsa.stattools.
 module statsmodels_tsa
+    use statsmodels_armax_gls, only : armax_gls_fit, armax_gls_results
+    use statsmodels_ar_moment_estimators, only : durbin_levinson_ar_fit, yule_walker_ar_fit, &
+        ar_moment_results
     use statsmodels_tsatools, only : lagmat, lagmat_result, lagmat_results, lagmat2ds, &
         add_lag, add_trend, detrend
     use statsmodels_filtertools, only : recursive_filter, convolution_filter, &
@@ -11,6 +14,7 @@ module statsmodels_tsa
     use statsmodels_granger, only : grangercausalitytests, granger_tests_results, granger_lag_results
     use statsmodels_pccf, only : pccf, pccf_result, pccf_results
     use statsmodels_pacf_burg, only : pacf_burg, pacf_burg_result, pacf_burg_results
+    use statsmodels_burg_ar, only : burg_ar_fit, burg_ar, burg_ar_results
     use statsmodels_pacf_ols, only : pacf_ols, pacf_ols_result, pacf_ols_results
     use statsmodels_levinson_durbin, only : levinson_durbin, levinson_durbin_result, levinson_durbin_results
     use statsmodels_arma_order, only : arma_order_select_ic, arma_order_selection_results
@@ -37,6 +41,7 @@ module statsmodels_tsa
     implicit none
     private
     integer, parameter :: dp = real64
+    public :: armax_gls_fit, armax_gls_results
     public :: acf, acovf, pacf_yw, pccf, pccf_result, pccf_results, &
         ccovf, ccf, ccf_result, ccf_results, acorr_ljungbox, durbin_watson
     public :: leybourne, leybourne_results
@@ -45,6 +50,8 @@ module statsmodels_tsa
     public :: lagmat, lagmat_result, lagmat_results, lagmat2ds, add_lag, add_trend, detrend
     public :: grangercausalitytests, granger_tests_results, granger_lag_results
     public :: pacf_burg, pacf_burg_result, pacf_burg_results
+    public :: burg_ar_fit, burg_ar, burg_ar_results
+    public :: durbin_levinson_ar_fit, yule_walker_ar_fit, ar_moment_results
     public :: pacf_ols, pacf_ols_result, pacf_ols_results
     public :: levinson_durbin, levinson_durbin_result, levinson_durbin_results
     public :: arma_order_select_ic, arma_order_selection_results

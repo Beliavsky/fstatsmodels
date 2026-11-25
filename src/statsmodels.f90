@@ -1,6 +1,50 @@
 ! SPDX-License-Identifier: MIT
 ! Convenience umbrella module for the initial statsmodels Fortran port.
 module statsmodels
+    use statsmodels_armax_gls, only : armax_gls_fit, armax_gls_results
+    use statsmodels_feasible_gls, only : feasible_gls_fit, gls_het_fit, feasible_gls_results
+    use statsmodels_gee_ar1, only : gee_ar1_fit, gee_ar1_pearson_correlation
+    use statsmodels_extreme_value_copula, only : extreme_value_copula, &
+        extreme_value_fit_results, ev_asym_logistic, ev_husler_reiss, &
+        ev_asym_mixed, ev_fit_mle
+    use statsmodels_glm_influence, only : glm_influence, glm_influence_results
+    use statsmodels_mle_influence, only : mle_influence, mle_influence_results
+    use statsmodels_burg_ar, only : burg_ar_fit, burg_ar, burg_ar_results
+    use statsmodels_ar_moment_estimators, only : durbin_levinson_ar_fit, yule_walker_ar_fit, &
+        ar_moment_results
+    use statsmodels_glm_negative_binomial, only : glm_negative_binomial_log, &
+        glm_negative_binomial_results, glm_nb_loglike
+    use statsmodels_glm_power, only : glm_gamma_log, glm_inverse_gaussian_log, &
+        glm_tweedie_log, glm_power_results
+    use statsmodels_zero_inflated_generalized_poisson, only : &
+        zero_inflated_generalized_poisson_fit, zigp_results, zigp_loglike_score, &
+        zigp_information, zigp_probabilities
+    use statsmodels_elastic_net, only : elastic_net_fit, elastic_net_results
+    use statsmodels_nonlinear_ls, only : nonlinear_ls_fit, nonlinear_ls_results, &
+        nonlinear_ls_predictor, nonlinear_ls_jacobian
+    use statsmodels_truncated_generalized_poisson, only : truncated_generalized_poisson_fit, &
+        truncated_generalized_poisson_results, truncated_generalized_poisson_loglike_score, &
+        truncated_generalized_poisson_information, truncated_generalized_poisson_probabilities
+    use statsmodels_generalized_poisson, only : generalized_poisson_fit, generalized_poisson_results, &
+        generalized_poisson_loglike_score, generalized_poisson_information, generalized_poisson_probabilities
+    use statsmodels_treatment_effects, only : teffects_fit, treatment_effects_fit, treatment_effects_results
+    use statsmodels_truncated_negbin, only : truncated_negbin_fit, truncated_negbin_results, &
+        truncated_negbin_loglike_score, truncated_negbin_information, truncated_negbin_probabilities
+    use statsmodels_truncated_poisson, only : truncated_poisson_fit, truncated_poisson_results, &
+        truncated_poisson_loglike_score, truncated_poisson_information, truncated_poisson_probabilities
+    use statsmodels_mnlogit, only : mnlogit_fit, multinomial_logit_fit, mnlogit_results, &
+        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities
+    use statsmodels_tmodel, only : student_t_regression_fit, student_t_regression_results, &
+        student_t_regression_loglike_score, student_t_regression_information
+    use statsmodels_betareg, only : beta_regression_fit, beta_regression_results, &
+        beta_regression_loglike_score, beta_regression_information
+    use statsmodels_sur, only : sur_fit, seemingly_unrelated_fit, sur_results
+    use statsmodels_sem2sls, only : sem2sls_fit, sem2sls_results
+    use statsmodels_gls, only : gls_fit, gls, gls_results
+    use statsmodels_gp_projected, only : gp_projected_fit, gp_projected_results
+    use statsmodels_gp_exact, only : gp_exact_fit, gp_exact_results, gp_rbf_covariance
+    use statsmodels_process_regression, only : process_mle_fit, process_mle_evaluate, &
+        process_mle_loglike, process_mle_score, process_gaussian_covariance, process_mle_results
     use statsmodels_ros, only : impute_ros, impute_ros_values, cohn_numbers, &
         ros_imputation_results, ros_cohn_results
     use statsmodels_hannan_rissanen, only : hannan_rissanen, hannan_rissanen_results
@@ -64,6 +108,10 @@ module statsmodels
         rate_equivalence_power_results, power_equivalence_poisson_2indep, &
         power_equivalence_neginb_2indep
     use statsmodels_oaxaca, only : oaxaca_two_fold, oaxaca_three_fold, oaxaca_results
+    use statsmodels_kernel_censored_regression, only : censored_kernel_fit, &
+        censored_kernel_cv, censored_kernel_bandwidth, censored_kernel_fit_auto, &
+        censored_kernel_results, censored_kernel_cv_results, &
+        censored_kernel_bandwidth_results, censored_kernel_weights
     use statsmodels_kernel_regression, only : kernel_regression, kernel_regression_fit, &
         kernel_regression_cv, kernel_regression_results, kernel_cv_results, &
         kernel_regression_fit_auto, kernel_regression_bandwidth, kernel_regression_aic, &
@@ -199,6 +247,9 @@ module statsmodels
     use statsmodels_dynamic_factor_mq, only : dynamic_factor_mq_fit, &
         dynamic_factor_mq_results, dynamic_factor_mq_forecast_results
     use statsmodels_varmax, only : varmax_fit, varmax_results, varmax_forecast_results
+    use statsmodels_bayes_mixed_glm_vb, only : bayes_mixed_glm_vb_fit, &
+        binomial_bayes_mixed_glm_vb_fit, poisson_bayes_mixed_glm_vb_fit, &
+        bayes_mixed_glm_vb_results, bayes_mixed_glm_vb_elbo
     use statsmodels_bayes_mixed_glm, only : bayes_mixed_glm_map, binomial_bayes_mixed_glm_fit, &
         poisson_bayes_mixed_glm_fit, bayes_mixed_glm_results
     use statsmodels_outliers_influence, only : ols_influence, outlier_test, &
@@ -216,6 +267,8 @@ module statsmodels
         linear_rainbow, spec_white, spec_white_fit
     use statsmodels_glm, only : glm_binomial, glm_poisson, glm_results
     use statsmodels_robust, only : rlm_fit, rlm_results
+    use statsmodels_robust_scale, only : robust_mad, robust_iqr, qn_scale, &
+        huber_proposal2, huber_scale_fit, robust_scale_results
     use statsmodels_discrete, only : probit_fit, negative_binomial_fit, discrete_results
     use statsmodels_count_margins, only: count_marginal_effects, count_wild_bootstrap_results, &
         count_wild_cluster_bootstrap
@@ -307,6 +360,35 @@ module statsmodels
     use statsmodels_conditional_kde, only: kde_conditional_fit, kde_conditional_results
     implicit none
     private
+    public :: armax_gls_fit, armax_gls_results
+    public :: feasible_gls_fit, gls_het_fit, feasible_gls_results
+    public :: gee_ar1_fit, gee_ar1_pearson_correlation
+    public :: extreme_value_copula, extreme_value_fit_results, ev_asym_logistic
+    public :: ev_husler_reiss, ev_asym_mixed, ev_fit_mle
+    public :: glm_influence, glm_influence_results
+    public :: mle_influence, mle_influence_results
+    public :: glm_negative_binomial_log, glm_negative_binomial_results, glm_nb_loglike
+    public :: glm_gamma_log, glm_inverse_gaussian_log, glm_tweedie_log, glm_power_results
+    public :: elastic_net_fit, elastic_net_results
+    public :: nonlinear_ls_fit, nonlinear_ls_results, nonlinear_ls_predictor, nonlinear_ls_jacobian
+    public :: truncated_generalized_poisson_fit, truncated_generalized_poisson_results, &
+        truncated_generalized_poisson_loglike_score, truncated_generalized_poisson_information, &
+        truncated_generalized_poisson_probabilities
+    public :: teffects_fit, treatment_effects_fit, treatment_effects_results
+    public :: truncated_negbin_fit, truncated_negbin_results, truncated_negbin_loglike_score, &
+        truncated_negbin_information, truncated_negbin_probabilities
+    public :: truncated_poisson_fit, truncated_poisson_results, &
+        truncated_poisson_loglike_score, truncated_poisson_information, truncated_poisson_probabilities
+    public :: mnlogit_fit, multinomial_logit_fit, mnlogit_results, &
+        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities
+    public :: student_t_regression_fit, student_t_regression_results, &
+        student_t_regression_loglike_score, student_t_regression_information
+    public :: beta_regression_fit, beta_regression_results, &
+        beta_regression_loglike_score, beta_regression_information
+    public :: process_mle_fit, process_mle_evaluate, process_mle_loglike, process_mle_score
+    public :: process_gaussian_covariance, process_mle_results
+    public :: gp_exact_fit, gp_exact_results, gp_rbf_covariance
+    public :: gp_projected_fit, gp_projected_results
     public :: impute_ros, impute_ros_values, cohn_numbers
     public :: ros_imputation_results, ros_cohn_results
     public :: hannan_rissanen, hannan_rissanen_results
@@ -334,6 +416,9 @@ module statsmodels
     public :: hotelling_region_contains
     public :: ols, wls, add_constant, regression_results, hypothesis_results
     public :: oaxaca_two_fold, oaxaca_three_fold, oaxaca_results
+    public :: censored_kernel_fit, censored_kernel_cv, censored_kernel_bandwidth
+    public :: censored_kernel_fit_auto, censored_kernel_results, censored_kernel_cv_results
+    public :: censored_kernel_bandwidth_results, censored_kernel_weights
     public :: kernel_regression, kernel_regression_fit, kernel_regression_cv
     public :: kernel_regression_results, kernel_cv_results
     public :: kernel_regression_fit_auto, kernel_regression_bandwidth, kernel_regression_aic
@@ -358,6 +443,8 @@ module statsmodels
     public :: tukey_hsd_results, pairwise_tukeyhsd, tukeyhsd, games_howell
     public :: studentized_range_cdf, studentized_range_sf, studentized_range_ppf
     public :: iv2sls_fit, linear_ivgmm_fit, ivgmm_fit, iv_gmm_results, iv_prediction_callback
+    public :: burg_ar_fit, burg_ar, burg_ar_results
+    public :: durbin_levinson_ar_fit, yule_walker_ar_fit, ar_moment_results
     public :: acf, acovf, pacf_yw, pacf_burg, pacf_burg_result, pacf_burg_results, &
         pacf_ols, pacf_ols_result, pacf_ols_results, &
         levinson_durbin, levinson_durbin_result, levinson_durbin_results, &
@@ -367,6 +454,9 @@ module statsmodels
     public :: breakvar_heteroskedasticity_test, breakvar_results, breakvar_matrix_results
     public :: block_jackknife, block_jackknife_scalar, block_jackknife_vector
     public :: block_jackknife_results, block_jackknife_vector_results
+    public :: gls_fit, gls, gls_results
+    public :: sur_fit, seemingly_unrelated_fit, sur_results
+    public :: sem2sls_fit, sem2sls_results
     public :: autoreg_results, autoreg_fit, adfuller, kpss, coint, coint_results, &
         stationarity_results, autoreg_select_order, lag_order_results
     public :: zivot_andrews, range_unit_root_test, za_results, range_unitroot_results
@@ -498,6 +588,12 @@ module statsmodels
     public :: vecm_status_ill_conditioned, vecm_status_optimizer_failed
     public :: glm_binomial, glm_poisson, glm_results
     public :: rlm_fit, rlm_results
+    public :: robust_mad, robust_iqr, qn_scale, huber_proposal2, &
+        huber_scale_fit, robust_scale_results
+    public :: zero_inflated_generalized_poisson_fit, zigp_results, &
+        zigp_loglike_score, zigp_information, zigp_probabilities
+    public :: generalized_poisson_fit, generalized_poisson_results, &
+        generalized_poisson_loglike_score, generalized_poisson_information, generalized_poisson_probabilities
     public :: probit_fit, negative_binomial_fit, discrete_results
     public :: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results, count_marginal_effects
     public :: count_joint_wald_results, count_joint_wild_results, count_joint_region_results
@@ -531,6 +627,9 @@ module statsmodels
     public :: dynamic_factor_fit, dynamic_factor_results, dynamic_factor_forecast_results
     public :: varmax_fit, varmax_results, varmax_forecast_results
     public :: dynamic_factor_mq_fit, dynamic_factor_mq_results, dynamic_factor_mq_forecast_results
+    public :: bayes_mixed_glm_vb_fit, binomial_bayes_mixed_glm_vb_fit, &
+        poisson_bayes_mixed_glm_vb_fit, bayes_mixed_glm_vb_results, &
+        bayes_mixed_glm_vb_elbo
     public :: bayes_mixed_glm_map, binomial_bayes_mixed_glm_fit, poisson_bayes_mixed_glm_fit, bayes_mixed_glm_results
     public :: ols_influence, outlier_test, variance_inflation_factor
     public :: ols_influence_results, outlier_test_results, vif_results

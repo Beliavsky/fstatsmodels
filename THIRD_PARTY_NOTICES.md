@@ -477,3 +477,84 @@ were generated using Python `statsmodels.stats.anova.AnovaRM` 0.14.6;
 no Python implementation source or numerical tables were copied into the
 new module. The Python project is BSD-3-Clause licensed, with notice kept
 at `licenses/statsmodels-BSD-3-Clause.txt`.
+
+## Version 0.200.0: GP covariance derivative adaptation (Apache-2.0)
+
+`src/gp_exact.f90` includes a **modified adaptation** of the squared-exponential
+value, first-derivative and cross-derivative covariance formulas from
+`ots22/gpf/src/cov_sqexp.f90`, developed by the contributors to `ots22/gpf`,
+at https://github.com/ots22/gpf (Apache License 2.0). The changes include
+self-contained array interfaces, shape and error checking, correlated noise,
+multidimensional derivative observations and dense conditioning. A copy of
+its Apache-2.0 license is included in `licenses/gpf-Apache-2.0.txt`. The
+modified file carries an attribution and change notice at the top. No NLopt,
+LAPACK, or other GPF dependencies were incorporated.
+
+The API of `lazy-fortran/fortgp` (Copyright 2025 lazy-fortran, MIT) informed
+the design of the exact-GP utility and its known-answer test. No source code
+from that project was copied or linked. Its license is reproduced for
+reference in `licenses/fortgp-MIT.txt`. See https://github.com/lazy-fortran/fortgp.
+
+The grouped nonstationary `src/process_regression.f90` is an independent
+Fortran implementation of `statsmodels.regression.process_regression.ProcessMLE`
+using standard public mathematical formulas; no code from the above GP
+repositories is incorporated into that module.
+
+## Version 0.201.0: projected-process sparse GP (Apache-2.0)
+
+`src/gp_projected.f90` adapts the reduced-rank covariance representation,
+Woodbury marginal likelihood, and inducing-point conditioning approach from
+`ots22/gpf/src/gp_sparse.f90`, contributors to the Apache-2.0 `gpf` library:
+https://github.com/ots22/gpf/blob/master/src/gp_sparse.f90. It is a modified,
+self-contained implementation: arbitrary inducing locations, derivative
+observations, heteroscedastic independent noise, stable Cholesky solves, full
+predictive covariance and an independently implemented FITC diagonal correction.
+The full Apache License 2.0 notice remains in `licenses/gpf-Apache-2.0.txt`,
+and this file is marked with an SPDX license identifier and modification notice.
+No LAPACK/NLopt dependencies or upstream library modules are included. The
+Python/NumPy fixture generator independently constructs dense covariance
+matrices; the Fortran implementation uses reduced systems.
+
+## Version 0.202.0: Generalized least squares
+
+`src/gls.f90` independently implements Gaussian generalized least squares
+with supplied covariance matrices using the standard Cholesky whitening and
+SVD least-squares formulas. Statsmodels 0.14.6 was used only as a numerical
+reference to generate tests. **No external Fortran or Python source was
+copied or adapted** in the new module. No additional runtime dependencies or
+third-party license obligations are introduced.
+
+## v0.222.0: GLMInfluence numerical reference
+
+`src/glm_influence.f90` is an independent implementation of the generalized
+linear-model influence formulas described by
+`statsmodels.stats.outliers_influence.GLMInfluence` and
+`statsmodels.genmod.generalized_linear_model.GLMResults.get_influence`.
+Statsmodels 0.14.6 (BSD-3-Clause) is used only to produce deterministic
+numerical reference fixtures. No Python or third-party source was copied.
+The existing statsmodels BSD-3-Clause attribution file is retained at
+`licenses/statsmodels-BSD-3-Clause.txt`.
+
+## v0.223.0: Extreme-value copula numerical verification
+
+`src/extreme_value_copula.f90` independently implements the public mathematical
+Pickands dependence functions of the Huesler-Reiss, Tawn asymmetric logistic,
+and asymmetric mixed extreme-value copulas. Python statsmodels 0.14.6
+`statsmodels.distributions.copula.extreme_value` and `depfunc_ev`
+(BSD-3-Clause, attributed via `licenses/statsmodels-BSD-3-Clause.txt`) were
+used as numerical reference oracles and to establish the parameter conventions.
+No Python source code or tables were copied into the Fortran implementation.
+The Huesler-Reiss tail-density formula is algebraically stabilized relative
+to direct evaluation of the Python expression. `scipy.optimize` was used only
+for independent reference fitting; SciPy is not a Fortran runtime dependency.
+
+## Version 0.224.0 — AR(1) GEE working correlation
+
+`src/gee_ar1.f90` is independently written Fortran based on the published
+Liang–Zeger generalized estimating-equations method and the usual AR(1)
+tridiagonal precision identity. Its grid-based Pearson residual moment
+convention and results are tested against
+`statsmodels.genmod.cov_struct.Autoregressive(grid=True)` in Python
+statsmodels 0.14.6 (BSD-3-Clause). No Python implementation was copied.
+The reference Python package license is retained in
+`licenses/statsmodels-BSD-3-Clause.txt`.

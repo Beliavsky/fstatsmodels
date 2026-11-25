@@ -5,6 +5,10 @@
 module statsmodels_nonparametric
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    use statsmodels_kernel_censored_regression, only : censored_kernel_fit, &
+        censored_kernel_cv, censored_kernel_bandwidth, censored_kernel_fit_auto, &
+        censored_kernel_results, censored_kernel_cv_results, &
+        censored_kernel_bandwidth_results, censored_kernel_weights
     use statsmodels_jonckheere_terpstra, only : jonckheere_terpstra, &
         jonckheere_terpstra_samples, jonckheere_terpstra_results, ordered_sample
     use statsmodels_stattools, only : medcouple, robust_skewness, &
@@ -29,6 +33,9 @@ module statsmodels_nonparametric
     public :: samplesize_rank_compare_onetail, power_rank_compare_onetail
     public :: rank_samplesize_results, rank_power_results
     public :: lowess_fit, lowess, lowess_results, kde_univariate_fit, kde_results
+    public :: censored_kernel_fit, censored_kernel_cv, censored_kernel_bandwidth
+    public :: censored_kernel_fit_auto, censored_kernel_results, censored_kernel_cv_results
+    public :: censored_kernel_bandwidth_results, censored_kernel_weights
     public :: jonckheere_terpstra, jonckheere_terpstra_samples, &
         jonckheere_terpstra_results, ordered_sample
 

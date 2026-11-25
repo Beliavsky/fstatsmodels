@@ -1,0 +1,371 @@
+! SPDX-License-Identifier: MIT
+! GEE with an AR(1) working correlation, matching the grid=True
+! statsmodels.genmod.cov_struct.Autoregressive method-of-moments update.
+!
+! Independently written Fortran implementation; statsmodels is BSD-3-Clause.
+module statsmodels_gee_ar1
+    use, intrinsic :: iso_fortran_env, only : real64
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+    use statsmodels_gee, only : gee_results
+    implicit none
+    private
+    integer, parameter :: dp=real64
+    public :: gee_ar1_fit, gee_ar1_pearson_correlation
+
+contains
+
+    function gee_ar1_fit(y,x,groups,family,offset,max_iter,tol) result(res)
+        !! Generalized estimating equations with grid-based AR(1) working dependence.
+        !! Observations in each group are ordered as encountered in the input.
+        !! The design matrix must contain its own intercept, if required.
+        real(dp), intent(in) :: y(:)            !! responses, length n
+        real(dp), intent(in) :: x(:,:)          !! design matrix, (n,p)
+        integer, intent(in) :: groups(:)        !! cluster labels, length n
+        character(len=*), intent(in), optional :: family !! gaussian/binomial/poisson
+        real(dp), intent(in), optional :: offset(:)      !! fixed link offsets, length n
+        integer, intent(in), optional :: max_iter        !! maximum iterations, default 200
+        real(dp), intent(in), optional :: tol            !! coefficient/correlation tolerance, default 1e-9
+        type(gee_results) :: res
+        real(dp), allocatable :: off(:), beta(:), mu(:), variance(:), deriv(:), z(:)
+        real(dp), allocatable :: bread(:,:), score(:), delta(:), invbread(:,:), meat(:,:)
+        integer, allocatable :: gidx(:), gsize(:), glabel(:)
+        integer :: n,p,ng,g,i,j,it,maxit
+        real(dp) :: rho,rnew,step,tolerance
+        logical :: ok,done
+        n=size(y)
+        p=size(x,2)
+        res%nobs=n
+        res%cov_struct='autoregressive'
+        if (present(family)) res%family=family
+        if (n<4 .or. p<1 .or. p>=n .or. size(x,1)/=n .or. size(groups)/=n) then
+            res%message='Require y(n), x(n,p), groups(n), n>p and n>=4'
+            return
+        end if
+        if (.not. all(ieee_is_finite(y)) .or. .not. all(ieee_is_finite(x))) then
+            res%message='Nonfinite responses or predictors'
+            return
+        end if
+        select case (trim(res%family))
+        case ('gaussian')
+        case ('binomial')
+            if (any(y<0.0_dp) .or. any(y>1.0_dp) .or. &
+                any(abs(y-anint(y))>1.0e-12_dp)) then
+                res%message='Binomial GEE requires binary responses'
+                return
+            end if
+        case ('poisson')
+            if (any(y<0.0_dp) .or. any(abs(y-anint(y))>1.0e-12_dp)) then
+                res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case default
+            res%message='Unsupported GEE family'
+            return
+        end select
+        allocate(off(n))
+        off=0.0_dp
+        if (present(offset)) then
+            if (size(offset)/=n) then
+                res%message='GEE offset length mismatch'
+                return
+            end if
+            if (.not. all(ieee_is_finite(offset))) then
+                res%message='Nonfinite GEE offsets'
+                return
+            end if
+            off=offset
+        end if
+        maxit=200
+        if (present(max_iter)) maxit=max_iter
+        tolerance=1.0e-9_dp
+        if (present(tol)) tolerance=tol
+        if (maxit<1 .or. .not. ieee_is_finite(tolerance) .or. tolerance<=0.0_dp) then
+            res%message='Invalid GEE optimizer settings'
+            return
+        end if
+        allocate(gidx(n),gsize(n),glabel(n))
+        gsize=0
+        ng=0
+        do i=1,n
+            g=0
+            do j=1,ng
+                if (groups(i)==glabel(j)) then
+                    g=j
+                    exit
+                end if
+            end do
+            if (g==0) then
+                ng=ng+1
+                glabel(ng)=groups(i)
+                g=ng
+            end if
+            gidx(i)=g
+            gsize(g)=gsize(g)+1
+        end do
+        res%n_groups=ng
+        if (maxval(gsize(1:ng))<=1) then
+            res%message='AR(1) GEE requires repeated observations per cluster'
+            return
+        end if
+        allocate(beta(p),mu(n),variance(n),deriv(n),z(n), &
+                 bread(p,p),score(p),delta(p),invbread(p,p),meat(p,p))
+        beta=0.0_dp
+        rho=0.0_dp
+        done=.false.
+        do it=1,maxit
+            call ar1_working(y,x,off,beta,res%family,mu,variance,deriv,z,ok)
+            if (.not. ok) then
+                res%message='Invalid GEE predictor or variance'
+                return
+            end if
+            call ar1_matrices(x,variance,deriv,z,gidx,ng,rho,bread,score)
+            call ar1_linear_solve(bread,score,delta,ok)
+            if (.not. ok) then
+                res%message='Singular AR(1) GEE sensitivity matrix'
+                return
+            end if
+            step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+            beta=beta+step*delta
+            call ar1_working(y,x,off,beta,res%family,mu,variance,deriv,z,ok)
+            if (.not. ok) then
+                res%message='Invalid AR(1) GEE mean update'
+                return
+            end if
+            rnew=gee_ar1_pearson_correlation(z,gidx,ng)
+            ! Keep the precision matrix well-conditioned, especially with
+            ! few clusters or residuals that are almost perfectly correlated.
+            rnew=max(-0.98_dp,min(0.98_dp,rnew))
+            res%iterations=it
+            if (maxval(abs(step*delta))<tolerance .and. &
+                abs(rnew-rho)<max(tolerance,1.0e-10_dp)) then
+                rho=rnew
+                done=.true.
+                exit
+            end if
+            rho=rnew
+        end do
+        call ar1_working(y,x,off,beta,res%family,mu,variance,deriv,z,ok)
+        if (.not. ok) then
+            res%message='Invalid final AR(1) GEE fitted means'
+            return
+        end if
+        call ar1_matrices(x,variance,deriv,z,gidx,ng,rho,bread,score,meat)
+        call ar1_inverse(bread,invbread,ok)
+        if (.not. ok) then
+            res%message='Singular final AR(1) GEE information matrix'
+            return
+        end if
+        res%params=beta
+        res%fittedvalues=mu
+        res%dep_params=rho
+        res%scale=1.0_dp
+        if (res%family=='gaussian') res%scale=sum(z*z)/real(n-p,dp)
+        res%cov_naive=res%scale*invbread
+        res%cov_robust=matmul(matmul(invbread,meat),invbread)
+        res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
+        res%bse=sqrt(max(0.0_dp,[(res%cov_robust(j,j),j=1,p)]))
+        res%zvalues=0.0_dp*beta
+        res%pvalues=0.0_dp*beta+1.0_dp
+        do j=1,p
+            if (res%bse(j)<=0.0_dp) cycle
+            res%zvalues(j)=beta(j)/res%bse(j)
+            res%pvalues(j)=erfc(abs(res%zvalues(j))/sqrt(2.0_dp))
+        end do
+        res%score_inf_norm=maxval(abs(score))
+        res%converged=done
+        if (done) then
+            res%status=0
+            res%message='Converged'
+        else
+            res%status=2
+            res%message='AR(1) GEE iteration limit reached'
+        end if
+    end function gee_ar1_fit
+
+    function gee_ar1_pearson_correlation(pearson,group_index,n_groups) result(rho)
+        !! Equal-cluster grid moment: sum(mean lag-1 products) /
+        !! sum(mean squared Pearson residuals), as in statsmodels grid=True.
+        real(dp), intent(in) :: pearson(:)      !! standardized residuals (n)
+        integer, intent(in) :: group_index(:)  !! mapped group IDs, 1..n_groups
+        integer, intent(in) :: n_groups        !! number of clusters
+        real(dp) :: rho                        !! estimated lag-one correlation
+        real(dp) :: lag0,lag1
+        integer, allocatable :: idx(:)
+        integer :: i,g,k
+        lag0=0.0_dp
+        lag1=0.0_dp
+        rho=0.0_dp
+        if (size(group_index)/=size(pearson) .or. n_groups<1) return
+        if (.not. all(ieee_is_finite(pearson))) return
+        do g=1,n_groups
+            idx=pack([(i,i=1,size(pearson))],group_index==g)
+            k=size(idx)
+            if (k==0) cycle
+            if (k>1) then
+                lag1=lag1+sum(pearson(idx(1:k-1))*pearson(idx(2:k)))/real(k-1,dp)
+                lag0=lag0+sum(pearson(idx)**2)/real(k,dp)
+            end if
+        end do
+        if (lag0>tiny(lag0)) rho=lag1/lag0
+    end function gee_ar1_pearson_correlation
+
+    subroutine ar1_working(y,x,offset,beta,family,mu,v,dmu,z,ok)
+        real(dp), intent(in) :: y(:)          !! observed responses (n)
+        real(dp), intent(in) :: x(:,:)        !! design matrix (n,p)
+        real(dp), intent(in) :: offset(:)     !! linear offsets (n)
+        real(dp), intent(in) :: beta(:)       !! coefficients (p)
+        character(len=*), intent(in) :: family !! Gaussian, binomial, or Poisson
+        real(dp), intent(out) :: mu(:)       !! fitted means (n)
+        real(dp), intent(out) :: v(:)        !! response variance function (n)
+        real(dp), intent(out) :: dmu(:)      !! mean derivative by link (n)
+        real(dp), intent(out) :: z(:)        !! Pearson residuals (n)
+        logical, intent(out) :: ok          !! valid finite working moments
+        real(dp) :: eta(size(y))
+        eta=matmul(x,beta)+offset
+        ok=.false.
+        if (.not. all(ieee_is_finite(eta))) return
+        select case (trim(family))
+        case ('gaussian')
+            mu=eta
+            v=1.0_dp
+            dmu=1.0_dp
+        case ('binomial')
+            eta=max(-30.0_dp,min(30.0_dp,eta))
+            mu=1.0_dp/(1.0_dp+exp(-eta))
+            v=max(1.0e-12_dp,mu*(1.0_dp-mu))
+            dmu=mu*(1.0_dp-mu)
+        case ('poisson')
+            if (maxval(eta)>30.0_dp) return
+            mu=exp(max(-30.0_dp,eta))
+            v=max(1.0e-12_dp,mu)
+            dmu=mu
+        case default
+            return
+        end select
+        z=(y-mu)/sqrt(v)
+        ok=all(ieee_is_finite(z))
+    end subroutine ar1_working
+
+    subroutine ar1_matrices(x,v,dmu,z,group,ng,rho,bread,score,meat)
+        !! Accumulate D_g' R_g^-1 D_g and D_g' R_g^-1 z_g using AR(1)
+        !! tridiagonal inverse, without constructing dense cluster matrices.
+        real(dp), intent(in) :: x(:,:)       !! design matrix (n,p)
+        real(dp), intent(in) :: v(:)         !! variance function (n)
+        real(dp), intent(in) :: dmu(:)       !! link derivatives (n)
+        real(dp), intent(in) :: z(:)         !! Pearson residuals (n)
+        integer, intent(in) :: group(:)     !! mapped group numbers (n)
+        integer, intent(in) :: ng           !! number of clusters
+        real(dp), intent(in) :: rho         !! AR(1) working correlation
+        real(dp), intent(out) :: bread(:,:) !! sensitivity matrix (p,p)
+        real(dp), intent(out) :: score(:)   !! estimating score (p)
+        real(dp), intent(out), optional :: meat(:,:) !! sandwich meat (p,p)
+        integer, allocatable :: idx(:)
+        real(dp), allocatable :: d(:,:), rd(:,:), zz(:), rz(:)
+        real(dp) :: sg(size(score))
+        integer :: i,j,g,n,p
+        bread=0.0_dp
+        score=0.0_dp
+        if (present(meat)) meat=0.0_dp
+        p=size(x,2)
+        do g=1,ng
+            idx=pack([(i,i=1,size(z))],group==g)
+            n=size(idx)
+            if (n==0) cycle
+            allocate(d(n,p),rd(n,p),zz(n),rz(n))
+            do j=1,p
+                d(:,j)=x(idx,j)*dmu(idx)/sqrt(v(idx))
+            end do
+            zz=z(idx)
+            call ar1_precision_multiply(zz,rho,rz)
+            do j=1,p
+                call ar1_precision_multiply(d(:,j),rho,rd(:,j))
+            end do
+            bread=bread+matmul(transpose(d),rd)
+            sg=matmul(transpose(d),rz)
+            score=score+sg
+            if (present(meat)) then
+                do j=1,p
+                    meat(j,:)=meat(j,:)+sg(j)*sg
+                end do
+            end if
+            deallocate(d,rd,zz,rz)
+        end do
+    end subroutine ar1_matrices
+
+    subroutine ar1_precision_multiply(x,rho,result)
+        !! Multiply by the inverse unit-variance AR(1) correlation matrix.
+        real(dp), intent(in) :: x(:)       !! vector in temporal order (n)
+        real(dp), intent(in) :: rho        !! autoregressive coefficient, |rho|<1
+        real(dp), intent(out) :: result(:) !! R^-1*x, length n
+        real(dp) :: den
+        integer :: i,n
+        n=size(x)
+        if (n==0) return
+        if (n==1) then
+            result=x
+            return
+        end if
+        den=1.0_dp-rho*rho
+        result(1)=(x(1)-rho*x(2))/den
+        result(n)=(x(n)-rho*x(n-1))/den
+        do i=2,n-1
+            result(i)=((1.0_dp+rho*rho)*x(i)-rho*(x(i-1)+x(i+1)))/den
+        end do
+    end subroutine ar1_precision_multiply
+
+    subroutine ar1_linear_solve(a,b,x,ok)
+        !! Solve a small full-rank system using pivoted Gaussian elimination.
+        real(dp), intent(in) :: a(:,:)     !! nonsingular symmetric coefficient matrix (p,p)
+        real(dp), intent(in) :: b(:)       !! right-hand side (p)
+        real(dp), intent(out) :: x(:)      !! solution (p)
+        logical, intent(out) :: ok         !! success if finite and nonsingular
+        real(dp) :: aa(size(b),size(b)),bb(size(b)),tmp(size(b)),temp,fac,scl
+        integer :: n,k,i,ip
+        n=size(b)
+        aa=a
+        bb=b
+        scl=max(1.0_dp,maxval(abs(a)))
+        ok=.false.
+        do k=1,n
+            ip=maxloc(abs(aa(k:n,k)),dim=1)+k-1
+            if (abs(aa(ip,k))<=1.0e-13_dp*scl) return
+            if (ip/=k) then
+                tmp=aa(ip,:)
+                aa(ip,:)=aa(k,:)
+                aa(k,:)=tmp
+                temp=bb(ip)
+                bb(ip)=bb(k)
+                bb(k)=temp
+            end if
+            do i=k+1,n
+                fac=aa(i,k)/aa(k,k)
+                aa(i,k:n)=aa(i,k:n)-fac*aa(k,k:n)
+                bb(i)=bb(i)-fac*bb(k)
+            end do
+        end do
+        x=0.0_dp
+        do k=n,1,-1
+            x(k)=(bb(k)-sum(aa(k,k+1:n)*x(k+1:n)))/aa(k,k)
+        end do
+        ok=all(ieee_is_finite(x))
+    end subroutine ar1_linear_solve
+
+    subroutine ar1_inverse(a,ainv,ok)
+        !! Compute inverse of the sensitivity matrix by solves.
+        real(dp), intent(in) :: a(:,:)     !! nonsingular p-by-p matrix
+        real(dp), intent(out) :: ainv(:,:) !! inverse, p-by-p
+        logical, intent(out) :: ok         !! inverse found
+        real(dp) :: e(size(a,1)),x(size(a,1))
+        integer :: j
+        ainv=0.0_dp
+        do j=1,size(a,1)
+            e=0.0_dp
+            e(j)=1.0_dp
+            call ar1_linear_solve(a,e,x,ok)
+            if (.not. ok) return
+            ainv(:,j)=x
+        end do
+        ainv=0.5_dp*(ainv+transpose(ainv))
+    end subroutine ar1_inverse
+
+end module statsmodels_gee_ar1

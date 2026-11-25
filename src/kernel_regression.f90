@@ -13,6 +13,7 @@ module statsmodels_kernel_regression
     public :: kernel_regression_results, kernel_cv_results
     public :: kernel_regression_fit_auto, kernel_regression_bandwidth, kernel_regression_aic
     public :: kernel_bandwidth_results, kernel_aic_results
+    public :: psd_pseudoinverse_solve !! Shared small symmetric pseudoinverse for local regression
 
     type :: kernel_regression_results
         real(dp), allocatable :: mean(:)                 !! Fitted means, shape (npred)

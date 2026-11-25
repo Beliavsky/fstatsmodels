@@ -7,11 +7,15 @@ module statsmodels_robust
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
     use statsmodels_regression, only: regression_results, ols, wls, add_constant
     use scifort_normal, only: normal_sf
+    use statsmodels_robust_scale, only : robust_mad, robust_iqr, qn_scale, &
+        huber_proposal2, huber_scale_fit, robust_scale_results
     implicit none
     private
     integer, parameter :: dp = real64
     real(dp), parameter :: mad_normalizer = 0.6744897501960817_dp
     public :: rlm_fit, rlm_results
+    public :: robust_mad, robust_iqr, qn_scale, huber_proposal2, &
+        huber_scale_fit, robust_scale_results
 
     type :: rlm_results
         !! Robust M-estimation result. H1/H2/H3 are asymptotic covariances.
