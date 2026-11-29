@@ -51,7 +51,11 @@ program test_quantize
         call compare([grid%total],[sum(ref)],8.0e-13_dp)
         call compare([grid%at(grid%shape)],[ref(ncell)],8.0e-13_dp)
         if (.not. ieee_is_nan(grid%at(grid%shape+1))) error stop 'bad cell index'
-        if (grid%clipped_cells > 0) error stop 'unexpected clipping in benchmark'
+        ! Differencing CDFs can give a tiny negative value for a zero-mass cell.
+        ! Permit only clipping covered by the reported cancellation scale;
+        ! the independent cell-probability comparisons above still apply.
+        if (grid%clipped_cells > grid%cancellation_cells .or. &
+            grid%minimum_raw < -grid%max_roundoff) error stop 'clipping beyond roundoff in benchmark'
         if (kind <= 2) then
             calls = 0
             other = prob_mv_grid(axes,rectangle=direct_rectangle)

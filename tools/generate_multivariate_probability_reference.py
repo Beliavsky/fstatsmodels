@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent references: conditional quadrature, exact reductions, and SciPy CDFs."""
 from pathlib import Path
+from inspect import signature
 import numpy as np
 from scipy import stats, integrate, special
 
@@ -34,8 +35,12 @@ def add(a, b, r, df=INF, ref=None, exact=False, kind=''):
             ref = integrate.quad(f,a[0],b[0],epsabs=2e-13,epsrel=2e-11,limit=250)[0]
         else:
             if np.isinf(df):
+                # SciPy versions before the rng keyword use an internal integrator.
+                random_options = ({'rng': np.random.default_rng(749)}
+                                  if 'rng' in signature(stats.multivariate_normal.cdf).parameters
+                                  else {})
                 ref = stats.multivariate_normal.cdf(b,cov=r,lower_limit=a,maxpts=1500000,
-                    abseps=1e-9,releps=1e-8,rng=np.random.default_rng(749))
+                    abseps=1e-9,releps=1e-8,**random_options)
             else:
                 ref = stats.multivariate_t.cdf(b,shape=r,df=df,lower_limit=a,maxpts=1800000,
                     random_state=np.random.default_rng(749))

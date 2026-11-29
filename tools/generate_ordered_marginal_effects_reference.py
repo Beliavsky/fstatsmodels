@@ -4,6 +4,7 @@ Compare model probabilities against statsmodels OrderedModel; use complex-step
 parameter differentiation for delta-method inference. No upstream code copied.
 """
 from pathlib import Path
+from io import StringIO
 import itertools
 import numpy as np
 from scipy.special import ndtr
@@ -58,7 +59,7 @@ standard += [(at,method,d,c,False) for at,method,(d,c) in itertools.product(
 standard += [('overall','eydx',True,True,True),('mean','dydx',True,False,True),
              ('all','eyex',False,False,True),('median','dyex',False,False,True)]
 nd=8; cases=0; probchecks=0
-with OUT.open('w') as f:
+with StringIO() as f:
     f.write(f'{nd}\n')
     for idx in range(nd):
         link=('logit','probit')[idx%2]; n=120+idx*9; j=3+idx%3; k=3
@@ -66,7 +67,9 @@ with OUT.open('w') as f:
         latent=x @ np.array([.55,-.6,.24])+ (rng.logistic(size=n) if link=='logit' else rng.normal(size=n))
         y=np.digitize(latent,np.linspace(-1.1,1.3,j-1)); assert min(np.bincount(y))>=2
         model=OrderedModel(y,x,distr=link)
-        fit=model.fit(method='bfgs',disp=False,gtol=1e-9,maxiter=2000)
+        # Numerical likelihood gradients cannot reliably attain 1e-9 on all
+        # supported SciPy/statsmodels versions. Keep the convergence check.
+        fit=model.fit(method='bfgs',disp=False,gtol=1e-7,maxiter=2000)
         assert fit.mle_retvals['converged'], fit.mle_retvals
         theta=np.asarray(fit.params); cov=np.asarray(fit.cov_params())
         assert np.all(np.linalg.eigvalsh(cov)>0)
@@ -98,4 +101,8 @@ with OUT.open('w') as f:
                 crit=norm.isf(alpha/2)
                 for arr in (avg,jac,cv,se,z,2*norm.sf(abs(z)),avg-crit*se,avg+crit*se):write_arr(f,arr)
             cases+=1
+    # Publish only a complete fixture; a failed fit must not truncate the old one.
+    temporary = OUT.with_suffix('.dat.tmp')
+    temporary.write_text(f.getvalue(), encoding='utf-8')
+    temporary.replace(OUT)
 print(f'Generated {cases} cases from {nd} fitted models; {probchecks} probability comparisons with OrderedModel')
