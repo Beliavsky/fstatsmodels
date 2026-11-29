@@ -7,11 +7,12 @@ build="$(mktemp -d "${TMPDIR:-/tmp}/smf-mnlogit-slopes-XXXXXXXX")"
 trap 'rm -rf "$build"' EXIT
 cd "$build"
 flags=(-std=f2008 -O3 -fcheck=all -fbacktrace -Wall -Wextra -J. -I.)
+gfortran "${flags[@]}" -c "$root/src/conditional_enet.f90" -o conditional_enet.o
 gfortran "${flags[@]}" -c "$root/src/conditional.f90" -o conditional.o
 gfortran "${flags[@]}" -c "$root/src/conditional_mnlogit.f90" -o mnlogit.o
 gfortran "${flags[@]}" -c "$root/src/mixedlm.f90" -o mixedlm.o
 for t in conditional conditional_mnlogit conditional_mnlogit_four mixedlm mixedlm_slopes; do
-    gfortran "${flags[@]}" "$root/test/test_${t}.f90" conditional.o mnlogit.o mixedlm.o -o "test_${t}"
+    gfortran "${flags[@]}" "$root/test/test_${t}.f90" conditional.o conditional_enet.o mnlogit.o mixedlm.o -o "test_${t}"
     (cd "$root" && "$build/test_${t}")
 done
 # Check the new examples and umbrella exports using lightweight re-export.
@@ -25,7 +26,7 @@ end module statsmodels
 F90
 gfortran "${flags[@]}" -c statsmodels.f90 -o statsmodels.o
 for example in conditional_grouped conditional_multinomial mixedlm_random_intercept mixedlm_random_slopes; do
-    gfortran "${flags[@]}" "$root/example/${example}.f90" statsmodels.o conditional.o mnlogit.o mixedlm.o -o "$example"
+    gfortran "${flags[@]}" "$root/example/${example}.f90" statsmodels.o conditional.o conditional_enet.o mnlogit.o mixedlm.o -o "$example"
     (cd "$root" && "$build/$example")
 done
 printf 'ConditionalLogit/Poisson/MNLogit and random-intercept/slope MixedLM tests PASSED (%s)\n' "$root"

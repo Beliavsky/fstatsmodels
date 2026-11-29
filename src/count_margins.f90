@@ -3,6 +3,7 @@
 module statsmodels_count_margins
     use, intrinsic :: iso_fortran_env, only: real64, int64
     use scifort_normal, only: normal_ppf
+    use scifort_math, only: log1p_safe
     use scifort_student_t, only: t_ppf
     implicit none
     private
@@ -11,6 +12,8 @@ module statsmodels_count_margins
     public :: count_cluster_covariance, count_unique_groups
     public :: count_cluster2_covariance, count_unique_pairs
     public :: count_wild_cluster_bootstrap, count_wild_bootstrap_results
+    public :: inflation_link_valid, inflation_probability, inflation_logcdf, inflation_derivative, &
+        inflation_terms, inflation_start
 
     type :: count_marginal_effects
         !! Derivatives of the unconditional mean E[Y], keeping offset and exposure fixed.
@@ -66,6 +69,97 @@ module statsmodels_count_margins
         character(len=160) :: message='Not calculated' !! status and error reason
     end type count_wild_bootstrap_results
 contains
+    pure logical function inflation_link_valid(link) result(ok)
+        character(len=*), intent(in) :: link
+        ok=link=='logit' .or. link=='probit'
+    end function inflation_link_valid
+
+    pure elemental real(dp) function inflation_probability(t,link) result(v)
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        if (link=='probit') then
+            v=0.5_dp*erfc(-t/sqrt(2.0_dp))
+        else if (t>=0.0_dp) then
+            v=1.0_dp/(1.0_dp+exp(-t))
+        else
+            v=exp(t)/(1.0_dp+exp(t))
+        end if
+    end function inflation_probability
+
+    pure elemental real(dp) function inflation_logcdf(t,link) result(v)
+        !! Log of a symmetric CDF; evaluate the lower normal tail without clipping.
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        real(dp) :: term,series,inv2
+        integer :: j
+        if (link=='logit') then
+            v=min(t,0.0_dp)-log1p_safe(exp(-abs(t)))
+        else if (t>=0.0_dp) then
+            v=log1p_safe(-0.5_dp*erfc(t/sqrt(2.0_dp)))
+        else if (t>=-36.0_dp) then
+            v=log(0.5_dp*erfc(-t/sqrt(2.0_dp)))
+        else
+            ! Mills expansion at arguments where erfc can underflow.
+            inv2=(1.0_dp/t)**2
+            term=1.0_dp
+            series=term
+            do j=1,10
+                term=-term*real(2*j-1,dp)*inv2
+                series=series+term
+            end do
+            v=-0.5_dp*t*t-log(-t)-0.9189385332046727417803297364_dp+log(series)
+        end if
+    end function inflation_logcdf
+
+    pure elemental real(dp) function inflation_derivative(t,link) result(v)
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        if (link=='probit') then
+            v=exp(-0.5_dp*t*t-0.9189385332046727417803297364_dp)
+        else
+            v=inflation_probability(t,link)*inflation_probability(-t,link)
+        end if
+    end function inflation_derivative
+
+    pure subroutine inflation_terms(t,link,logp,logq,s1,s0,i1,i0,delta)
+        !! Complete-data log probabilities, scores and observed information.
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        real(dp), intent(out) :: logp
+        real(dp), intent(out) :: logq
+        real(dp), intent(out) :: s1
+        real(dp), intent(out) :: s0
+        real(dp), intent(out) :: i1
+        real(dp), intent(out) :: i0
+        real(dp), intent(out) :: delta
+        real(dp) :: logdensity
+        logp=inflation_logcdf(t,link)
+        logq=inflation_logcdf(-t,link)
+        if (link=='probit') then
+            logdensity=-0.5_dp*t*t-0.9189385332046727417803297364_dp
+            s1=exp(logdensity-logp)
+            s0=-exp(logdensity-logq)
+            i1=s1*(t+s1)
+            i0=s0*(t+s0)
+            delta=s1-s0
+        else
+            s1=inflation_probability(-t,link)
+            s0=-inflation_probability(t,link)
+            i1=-s1*s0
+            i0=i1
+            delta=1.0_dp
+        end if
+    end subroutine inflation_terms
+
+    pure real(dp) function inflation_start(prob,link) result(t)
+        real(dp), intent(in) :: prob
+        character(len=*), intent(in) :: link
+        if (link=='probit') then
+            t=normal_ppf(prob)
+        else
+            t=log(prob/(1.0_dp-prob))
+        end if
+    end function inflation_start
     function count_sandwich_covariance(bread,score_obs,cov_type) result(cov)
         !! Robust MLE covariance = B * sum_i(s_i*s_i^T) * B, with B=observed-information inverse.
         !! HC1 is n/(n-p) times HC0, where p includes estimated dispersion parameters.

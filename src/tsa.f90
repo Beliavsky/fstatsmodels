@@ -1,6 +1,11 @@
 ! SPDX-License-Identifier: MIT
 ! Selected univariate time-series tools inspired by statsmodels.tsa.stattools.
 module statsmodels_tsa
+    use statsmodels_arfima, only : fractional_filter, fractional_difference, fractional_integrate, &
+        arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
+        arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
+        arfima_filter_results, arfima_forecast_results, fractional_periodogram_results, long_memory_results, &
+        arfima_success, arfima_invalid, arfima_numerical, arfima_budget
     use statsmodels_armax_gls, only : armax_gls_fit, armax_gls_results
     use statsmodels_ar_moment_estimators, only : durbin_levinson_ar_fit, yule_walker_ar_fit, &
         ar_moment_results
@@ -40,6 +45,11 @@ module statsmodels_tsa
     use statsmodels_regression, only : regression_results, ols
     implicit none
     private
+    public :: fractional_filter, fractional_difference, fractional_integrate, &
+        arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
+        arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
+        arfima_filter_results, arfima_forecast_results, fractional_periodogram_results, long_memory_results, &
+        arfima_success, arfima_invalid, arfima_numerical, arfima_budget
     integer, parameter :: dp = real64
     public :: armax_gls_fit, armax_gls_results
     public :: acf, acovf, pacf_yw, pccf, pccf_result, pccf_results, &

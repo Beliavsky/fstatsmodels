@@ -2302,42 +2302,52 @@ contains
         upper=min(1.0_dp,center+half)
     end subroutine mc_wilson_95
 
-    subroutine count_simulate_model(theta,x,z,off,model,zero_nb,rng,y,valid)
-        !! Simulate independent ZIP, ZINB-2 or hurdle count outcomes under a
+    subroutine count_simulate_model(theta,x,z,off,model,zero_nb,rng,y,valid,pzero,inflation)
+        !! Simulate independent ZIP, ZINB-P or hurdle count outcomes under a
         !! fixed internal-scale parameter vector; no approximate normal count draws.
         real(dp), intent(in) :: theta(:)        !! internal parameter vector
         real(dp), intent(in) :: x(:,:)          !! count design, n by k
         real(dp), intent(in) :: z(:,:)          !! zero/inflation design, n by q
         real(dp), intent(in) :: off(:)          !! log-offset plus log-exposure, n
-        character(len=*), intent(in) :: model  !! zip, zinb2, hpoisson or hnb2
+        character(len=*), intent(in) :: model  !! zip, zinb1, zinb2, hpoisson or hnb2
         logical, intent(in) :: zero_nb         !! use NB2 censored zero gate (hurdle only)
         integer, intent(inout) :: rng          !! Park-Miller RNG state
         real(dp), allocatable, intent(out) :: y(:) !! simulated nonnegative integer counts
         logical, intent(out) :: valid          !! false if parameters/sampling are unsafe
+        integer, optional, intent(in) :: pzero !! gate NB power, default 2 when zero_nb
+        character(len=*), optional, intent(in) :: inflation !! logit or probit for zero-inflated models
         real(dp) :: mu,eta_gate,eta_count,pi0,alpha0,alpha_count,lambda,u,p0
-        integer :: n,k,q,i,ibeta,nextra,j,kdraw
-        logical :: hurdle,ok
+        integer :: n,k,q,i,ibeta,nextra,j,kdraw,pz
+        logical :: hurdle,ok,probit
         valid=.false.
+        probit=.false.
+        if (present(inflation)) then
+            if (inflation/='logit'.and.inflation/='probit') return
+            probit=inflation=='probit'
+        end if
         n=size(x,1)
         k=size(x,2)
         q=size(z,2)
         if (n<1 .or. size(z,1)/=n .or. size(off)/=n) return
         if (.not. all(ieee_is_finite(theta)) .or. .not. all(ieee_is_finite(x)) .or. &
             .not. all(ieee_is_finite(z)) .or. .not. all(ieee_is_finite(off))) return
-        hurdle=model=='hpoisson' .or. model=='hnb2'
-        if (.not. hurdle .and. model/='zip' .and. model/='zinb2') return
+        hurdle=model=='hpoisson' .or. model=='hnb2' .or. model=='hnb1'
+        pz=2
+        if (present(pzero)) pz=pzero
+        if (zero_nb .and. pz/=1 .and. pz/=2) return
+        if (.not. hurdle .and. model/='zip' .and. model/='zinb2' .and. model/='zinb1') return
         nextra=0
         if (hurdle .and. zero_nb) nextra=1
         ibeta=q+nextra+1
         j=ibeta+k-1
-        if (size(theta)/=j+merge(1,0,model=='hnb2' .or. model=='zinb2')) return
+        if (size(theta)/=j+merge(1,0,model=='hnb1' .or. model=='hnb2' .or. model=='zinb2' .or. model=='zinb1')) return
         alpha0=0.0_dp
         alpha_count=0.0_dp
         if (nextra==1) then
             if (theta(q+1)<-12.0_dp .or. theta(q+1)>5.0_dp) return
             alpha0=exp(theta(q+1))
         end if
-        if (model=='hnb2' .or. model=='zinb2') then
+        if (model=='hnb1' .or. model=='hnb2' .or. model=='zinb2' .or. model=='zinb1') then
             if (theta(j+1)<-12.0_dp .or. theta(j+1)>5.0_dp) return
             alpha_count=exp(theta(j+1))
         end if
@@ -2349,12 +2359,14 @@ contains
             if (.not. ieee_is_finite(eta_gate) .or. .not. ieee_is_finite(eta_count)) return
             if (abs(eta_count)>24.0_dp .or. abs(eta_gate)>24.0_dp) return
             mu=exp(eta_count)
-            if (mu>1.0e6_dp) return ! large counts are not supported by the analytic-score loops
+            if (mu>1.0e6_dp) return ! bound the sampling domain
             call next_uniform(rng,u)
             if (hurdle) then
                 lambda=exp(eta_gate)
                 if (alpha0==0.0_dp) then
                     p0=exp(-lambda)
+                else if (pz==1) then
+                    p0=exp(-lambda*log(1.0_dp+alpha0)/alpha0)
                 else
                     p0=exp(-log(1.0_dp+alpha0*lambda)/alpha0)
                 end if
@@ -2362,9 +2374,15 @@ contains
                     y(i)=0.0_dp
                     cycle
                 end if
-                call draw_zero_truncated(mu,alpha_count,rng,kdraw,ok)
+                if (model=='hnb1') then
+                    call draw_zero_truncated(mu,alpha_count/mu,rng,kdraw,ok)
+                else
+                    call draw_zero_truncated(mu,alpha_count,rng,kdraw,ok)
+                end if
             else
-                if (eta_gate>=0.0_dp) then
+                if (probit) then
+                    pi0=0.5_dp*erfc(-eta_gate/sqrt(2.0_dp))
+                else if (eta_gate>=0.0_dp) then
                     pi0=1.0_dp/(1.0_dp+exp(-eta_gate))
                 else
                     pi0=exp(eta_gate)/(1.0_dp+exp(eta_gate))
@@ -2373,7 +2391,11 @@ contains
                     y(i)=0.0_dp
                     cycle
                 end if
-                call draw_base_count(mu,alpha_count,rng,kdraw,ok)
+                if (model=='zinb1') then
+                    call draw_base_count(mu,alpha_count/mu,rng,kdraw,ok)
+                else
+                    call draw_base_count(mu,alpha_count,rng,kdraw,ok)
+                end if
             end if
             if (.not. ok) return
             y(i)=real(kdraw,dp)

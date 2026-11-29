@@ -6,9 +6,12 @@ module statsmodels_truncated_negbin
     use, intrinsic :: iso_fortran_env, only : real64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
     use scifort_incomplete_beta, only : betainc
+    use scifort_math, only : log1p_safe, expm1_safe
+    use scifort_log_gamma, only : log1p_minus_x, log_gamma_ratio_scaled, log_gamma_difference
     use scifort_linalg, only : cholesky_lower, solve_lower, linalg_status_success
     use statsmodels_regression, only : add_constant, ols, regression_results
     use statsmodels_truncated_poisson, only : truncated_poisson_fit, truncated_poisson_results
+    use statsmodels_binary_margins, only: count_mean_marginal_effects, binary_marginal_effects_results
     implicit none
     private
     integer, parameter :: dp=real64
@@ -16,6 +19,11 @@ module statsmodels_truncated_negbin
     public :: truncated_negbin_fit, truncated_negbin_results
     public :: truncated_negbin_loglike_score, truncated_negbin_information
     public :: truncated_negbin_probabilities
+    public :: negative_binomial_p_fit, negative_binomial_p_results
+    public :: negative_binomial_p_loglike_score, negative_binomial_p_information
+    public :: negative_binomial_p_probabilities, negative_binomial_p_score_obs
+    ! Shared scalar kernel and initialization for zero-inflated NB-P models.
+    public :: ordinary_nb_terms, ordinary_poisson_start
 
     type :: truncated_negbin_results
         !! Left-truncated generalized negative-binomial regression, NB-1 / NB-2.
@@ -50,8 +58,101 @@ module statsmodels_truncated_negbin
         procedure :: variance => truncated_negbin_variance
         procedure :: predict_prob => truncated_negbin_predict_prob
     end type truncated_negbin_results
+
+    type, extends(truncated_negbin_results) :: negative_binomial_p_results
+        !! Ordinary NB-P maximum likelihood; no truncation, p fixed at 1 or 2.
+        real(dp), allocatable :: fitted_variance(:) !! Var(Y|X), not prediction SE
+        real(dp), allocatable :: resid_pearson(:)
+        real(dp), allocatable :: loglike_obs(:)
+        real(dp), allocatable :: score_obs(:,:)    !! Raw beta/alpha observation scores
+        real(dp) :: pearson_chi2=0.0_dp
+        real(dp), allocatable :: exog(:,:), offset(:) !! Training design and combined offset
+    contains
+        procedure :: get_margeff => nbp_marginal_effects
+    end type negative_binomial_p_results
 contains
+    function nbp_marginal_effects(self,x,at,method,dummy,count,atexog,alpha,offset,exposure) result(res)
+        class(negative_binomial_p_results), intent(in) :: self
+        real(dp), intent(in), optional :: x(:,:), atexog(:,:), alpha, offset(:), exposure(:)
+        character(len=*), intent(in), optional :: at, method
+        logical, intent(in), optional :: dummy, count
+        type(binary_marginal_effects_results) :: res
+        real(dp), allocatable :: design(:,:), fixed(:)
+        res%message='Need a successful NB fit and reference design'
+        if (self%status/=0.or..not.allocated(self%params)) return
+        if (present(x)) then
+            design=x
+        else if (allocated(self%exog)) then
+            design=self%exog
+        else
+            return
+        end if
+        if (present(offset)) then
+            fixed=offset
+        else if (.not.present(exposure).and..not.present(x).and..not.present(atexog)) then
+            if (allocated(self%offset)) fixed=self%offset
+        end if
+        res=count_mean_marginal_effects(self%params,design,self%cov_params,self%inserted_intercept, &
+            at,method,dummy,count,atexog,alpha,fixed,exposure,n_exog=size(self%params)-1)
+    end function nbp_marginal_effects
+
     function truncated_negbin_fit(y,x,p,truncation,offset,exposure,add_intercept,start_params,max_iter,tol) result(fit)
+        !! Preserve the original truncated-model contract (cutoff >= 0).
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, optional, intent(in) :: p
+        integer, optional, intent(in) :: truncation
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        logical, optional, intent(in) :: add_intercept
+        real(dp), optional, intent(in) :: start_params(:)
+        integer, optional, intent(in) :: max_iter
+        real(dp), optional, intent(in) :: tol
+        type(truncated_negbin_results) :: fit
+        if (present(truncation)) then
+            if (truncation<0) then
+                fit%nobs=size(y)
+                fit%message='Truncation must be nonnegative'
+                return
+            end if
+        end if
+        fit=nbp_fit_core(y,x,p,truncation,offset,exposure,add_intercept,start_params,max_iter,tol)
+    end function truncated_negbin_fit
+
+    function negative_binomial_p_fit(y,x,p,offset,exposure,add_intercept,start_params,max_iter,tol) result(fit)
+        !! Ordinary NB1/NB2 MLE with a log mean and a positive estimated alpha.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        logical, optional, intent(in) :: add_intercept
+        real(dp), optional, intent(in) :: start_params(:)
+        integer, optional, intent(in) :: max_iter
+        real(dp), optional, intent(in) :: tol
+        type(negative_binomial_p_results) :: fit
+        real(dp), allocatable :: design(:,:)
+        logical :: ok
+        fit%truncated_negbin_results=nbp_fit_core(y,x,p,-1,offset,exposure,add_intercept,start_params,max_iter,tol)
+        if (fit%status/=0) return
+        ! Match discrete-model df_resid: count regressors, not the dispersion.
+        fit%df_resid=fit%nobs-fit%n_exog
+        fit%fitted_variance=fit%variance_trunc
+        fit%resid_pearson=fit%resid_response/sqrt(fit%fitted_variance)
+        fit%pearson_chi2=sum(fit%resid_pearson**2)
+        design=x
+        if (fit%inserted_intercept) design=add_constant(x)
+        fit%exog=design
+        allocate(fit%offset(size(y))); fit%offset=0.0_dp
+        if (present(offset)) fit%offset=offset
+        if (present(exposure)) fit%offset=fit%offset+log(exposure)
+        call negative_binomial_p_score_obs(y,design,fit%params,fit%loglike_obs,fit%score_obs,ok,fit%p,offset,exposure)
+        if (.not.ok) then
+            fit%status=2;fit%converged=.false.;fit%message='Invalid observation scores at fit'
+        end if
+    end function negative_binomial_p_fit
+
+    function nbp_fit_core(y,x,p,truncation,offset,exposure,add_intercept,start_params,max_iter,tol) result(fit)
         !! Maximum likelihood for observations known to satisfy Y > truncation.
         integer, intent(in) :: y(:)                    !! Nonnegative observed integer counts (n)
         real(dp), intent(in) :: x(:,:)                  !! Count regression matrix (n,k)
@@ -67,11 +168,11 @@ contains
         type(regression_results) :: rank_fit
         type(truncated_poisson_results) :: poi
         real(dp), allocatable :: design(:,:),off(:),theta(:),score(:),info(:,:),cov(:,:),mu(:)
-        real(dp) :: tolerance,ll,gradnorm,mean,variance,s
+        real(dp) :: tolerance,ll,gradnorm,mean,variance
         integer :: n,k,t,dispersion,itmax,i,j,istat,iterations
         logical :: ok,add_it,converged
         n=size(y);fit%nobs=n
-        fit%message='Expected n>k+1, finite X, nonnegative truncation and y>truncation'
+        fit%message='Expected n>k+1, finite X, nonnegative counts above cutoff, and p=1 or 2'
         if (n<4.or.size(x,1)/=n.or.size(x,2)<1) return
         if (.not.all(ieee_is_finite(x))) return
         dispersion=2
@@ -79,7 +180,8 @@ contains
         if (dispersion/=1.and.dispersion/=2) return
         t=0
         if (present(truncation)) t=truncation
-        if (t<0.or.t>1000.or.any(y<=t)) return
+        if (t< -1.or.t>1000.or.any(y<=t)) return
+        if (t==-1.and.all(y==0)) return
         fit%p=dispersion;fit%truncation=t
         call create_offset(n,off,ok,offset,exposure)
         fit%message='Invalid offset/exposure values or shapes'
@@ -121,19 +223,28 @@ contains
             theta(1:k)=start_params(1:k)
             theta(k+1)=log(start_params(k+1))
         else
-            poi=truncated_poisson_fit(y,design,truncation=t,offset=off,max_iter=100)
-            if (poi%status==0) then
-                theta(1:k)=poi%params
+            if (t==-1) then
+                call ordinary_poisson_start(y,design,off,theta(1:k))
+                mu=matmul(design,theta(1:k))+off
+                if (any(abs(mu)>100.0_dp)) return
+                mu=exp(mu)
+                theta(k+1)=log(max(0.05_dp,min(3.0_dp, &
+                    sum((real(y,dp)-mu)**2-mu)/max(tiny(1.0_dp),sum(mu**dispersion)))))
             else
-                do j=1,k
+                poi=truncated_poisson_fit(y,design,truncation=t,offset=off,max_iter=100)
+                if (poi%status==0) then
+                    theta(1:k)=poi%params
+                else
+                    do j=1,k
                     if (maxval(abs(design(:,j)-design(1,j)))<1.0e-12_dp) then
                         if (abs(design(1,j))>1.0e-12_dp) then
-                            theta(j)=(log(max(0.5_dp,real(sum(y),dp)/real(n,dp)-real(t,dp))) &
+                            theta(j)=(log(max(0.5_dp,sum(real(y,dp))/real(n,dp)-real(t,dp))) &
                                 -sum(off)/real(n,dp))/design(1,j)
                         end if
                         exit
                     end if
                 end do
+                end if
             end if
         end if
         fit%message='Initial NB-P likelihood is invalid'
@@ -158,6 +269,16 @@ contains
         if (.not.ok) then
             fit%status=2
             return
+        end if
+        if (t==-1) then
+            if (theta(k+1)<log(1.0e-6_dp)) then
+                fit%status=2;fit%message='No resolved positive dispersion MLE (near Poisson boundary)'
+                return
+            end if
+            if (abs(score(k+1))/real(n,dp)/exp(theta(k+1))>max(1.0e-5_dp,100.0_dp*tolerance)) then
+                fit%status=2;fit%message='Raw dispersion score did not converge'
+                return
+            end if
         end if
         call observed_information(y,design,off,theta,dispersion,t,info,ok)
         fit%message='Nonpositive or singular NB-P observed information'
@@ -201,7 +322,7 @@ contains
         fit%aic=-2.0_dp*ll+2.0_dp*real(k+1,dp)
         fit%bic=-2.0_dp*ll+log(real(n,dp))*real(k+1,dp)
         fit%status=0;fit%converged=.true.;fit%message='Converged'
-    end function truncated_negbin_fit
+    end function nbp_fit_core
 
     subroutine truncated_negbin_loglike_score(y,x,params,llf,score,valid,p,truncation,offset,exposure)
         !! Conditional log likelihood and exact score with respect to raw alpha.
@@ -274,6 +395,38 @@ contains
     end subroutine truncated_negbin_information
 
     function truncated_negbin_probabilities(x,params,counts,p,truncation,offset,exposure,valid) result(prob)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: params(:)
+        integer, intent(in) :: counts(:)
+        integer, optional, intent(in) :: p
+        integer, optional, intent(in) :: truncation
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        logical, optional, intent(out) :: valid
+        real(dp), allocatable :: prob(:,:)
+        if (present(truncation)) then
+            if (truncation<0) then
+                allocate(prob(size(x,1),size(counts)));prob=0.0_dp
+                if (present(valid)) valid=.false.
+                return
+            end if
+        end if
+        prob=nbp_probabilities_core(x,params,counts,p,truncation,offset,exposure,valid)
+    end function truncated_negbin_probabilities
+
+    function negative_binomial_p_probabilities(x,params,counts,p,offset,exposure,valid) result(prob)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: params(:)
+        integer, intent(in) :: counts(:)
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        logical, optional, intent(out) :: valid
+        real(dp), allocatable :: prob(:,:)
+        prob=nbp_probabilities_core(x,params,counts,p,-1,offset,exposure,valid)
+    end function negative_binomial_p_probabilities
+
+    function nbp_probabilities_core(x,params,counts,p,truncation,offset,exposure,valid) result(prob)
         !! Conditional NB-P probability matrix n-by-size(counts).
         real(dp), intent(in) :: x(:,:)                   !! New design (n,k)
         real(dp), intent(in) :: params(:)                !! [beta(k), alpha]
@@ -285,7 +438,7 @@ contains
         logical, optional, intent(out) :: valid          !! True if successful
         real(dp), allocatable :: prob(:,:)               !! Conditional count probabilities
         real(dp), allocatable :: off(:),eta(:)
-        real(dp) :: mu,r,z,tail,alpha,logpmf,dummy1,dummy2
+        real(dp) :: mu,r,z,tail,alpha,logpmf,dummy1,dummy2,h11,h12,h22,haa
         integer :: n,k,t,dispersion,i,j
         logical :: ok
         n=size(x,1);k=size(x,2)
@@ -297,7 +450,7 @@ contains
         if (present(p)) dispersion=p
         t=0
         if (present(truncation)) t=truncation
-        if (t<0.or.t>1000.or.(dispersion/=1.and.dispersion/=2)) return
+        if (t< -1.or.t>1000.or.(dispersion/=1.and.dispersion/=2)) return
         alpha=params(k+1)
         if (alpha<=0.0_dp) return
         call create_offset(n,off,ok,offset,exposure)
@@ -305,6 +458,9 @@ contains
         eta=matmul(x,params(1:k))+off
         if (.not.all(ieee_is_finite(eta))) return
         if (any(abs(eta)>600.0_dp)) return
+        if (t==-1) then
+            if (any(abs(eta)>100.0_dp).or.abs(log(alpha))>25.0_dp) return
+        end if
         do i=1,n
             mu=exp(eta(i))
             r=mu**(2-dispersion)/alpha
@@ -314,12 +470,16 @@ contains
             if (.not.ieee_is_finite(tail).or.tail<=tiny(1.0_dp)) return
             do j=1,size(counts)
                 if (counts(j)<=t) cycle
-                call nb_logpmf_score(counts(j),mu,r,2-dispersion,logpmf,dummy1,dummy2)
+                if (t==-1) then
+                    call ordinary_nb_terms(counts(j),mu,r,2-dispersion,logpmf,dummy1,dummy2,h11,h12,h22,haa)
+                else
+                    call nb_logpmf_score(counts(j),mu,r,2-dispersion,logpmf,dummy1,dummy2)
+                end if
                 prob(i,j)=exp(logpmf-log(tail))
             end do
         end do
         if (present(valid)) valid=.true.
-    end function truncated_negbin_probabilities
+    end function nbp_probabilities_core
 
     function truncated_negbin_predict_main(fit,xnew,offset,exposure,valid) result(mu)
         !! Untruncated NB-P mean, NOT conditional on survival above cutoff.
@@ -422,7 +582,7 @@ contains
         else
             design=xnew
         end if
-        prob=truncated_negbin_probabilities(design,fit%params,counts,fit%p,fit%truncation, &
+        prob=nbp_probabilities_core(design,fit%params,counts,fit%p,fit%truncation, &
             offset,exposure,valid)
     end function truncated_negbin_predict_prob
 
@@ -472,7 +632,13 @@ contains
         real(dp) :: r,z,s,s1,s2,fac2
         mean=0.0_dp;variance=0.0_dp;valid=.false.
         if (.not.ieee_is_finite(mu).or..not.ieee_is_finite(alpha)) return
-        if (mu<=0.0_dp.or.alpha<=0.0_dp.or.(p/=1.and.p/=2).or.t<0) return
+        if (mu<=0.0_dp.or.alpha<=0.0_dp.or.(p/=1.and.p/=2).or.t< -1) return
+        if (t==-1) then
+            if (log(alpha)+real(p,dp)*log(mu)>log(huge(1.0_dp))-2.0_dp) return
+            mean=mu;variance=mu+exp(log(alpha)+real(p,dp)*log(mu))
+            valid=ieee_is_finite(variance)
+            return
+        end if
         r=mu**(2-p)/alpha
         if (.not.ieee_is_finite(r).or.r<=0.0_dp) return
         z=mu/(mu+r)
@@ -527,10 +693,14 @@ contains
         n=size(y);k=size(x,2)
         allocate(score(k+1));score=0.0_dp;llf=0.0_dp;valid=.false.
         if (size(x,1)/=n.or.size(off)/=n.or.size(theta)/=k+1.or.k<1) return
-        if ((p/=1.and.p/=2).or.t<0.or.any(y<=t)) return
+        if ((p/=1.and.p/=2).or.t< -1.or.any(y<=t)) return
         if (.not.all(ieee_is_finite(x)).or..not.all(ieee_is_finite(theta))) return
         eta=matmul(x,theta(1:k))+off
         if (.not.all(ieee_is_finite(eta))) return
+        if (t==-1) then
+            call ordinary_evaluate(y,x,off,theta,p,llf,score,valid)
+            return
+        end if
         if (any(abs(eta)>250.0_dp).or.abs(theta(k+1))>10.0_dp) return
         alpha=exp(theta(k+1))
         do i=1,n
@@ -577,6 +747,10 @@ contains
         integer :: m,j
         m=size(theta)
         allocate(information(m,m),trial(m));information=0.0_dp;valid=.false.
+        if (t==-1) then
+            call ordinary_evaluate(y,x,off,theta,p,ll,a,valid,information=information)
+            return
+        end if
         do j=1,m
             h=2.0e-4_dp*max(1.0_dp,abs(theta(j)))
             trial=theta;trial(j)=theta(j)-2.0_dp*h
@@ -596,6 +770,318 @@ contains
         information=0.5_dp*(information+transpose(information))
         valid=all(ieee_is_finite(information))
     end subroutine observed_information
+
+    pure subroutine ordinary_nb_terms(y,mu,r,q,ll,se,sg,h11,h12,h22,haa)
+        !! Derivatives in log(mu), log(alpha). Work with scaled harmonic sums
+        !! rather than subtracting nearly equal log-gamma or digamma values.
+        integer, intent(in) :: y
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: r
+        integer, intent(in) :: q
+        real(dp), intent(out) :: ll
+        real(dp), intent(out) :: se
+        real(dp), intent(out) :: sg
+        real(dp), intent(out) :: h11
+        real(dp), intent(out) :: h12
+        real(dp), intent(out) :: h22
+        real(dp), intent(out) :: haa !! Raw alpha negative Hessian multiplied by alpha**2
+        real(dp) :: v,a,b,yy,acc,acc2,acc_log,acc_square,frac,rlog,dr,duu,dur,drr,c
+        integer :: j
+        yy=real(y,dp);v=mu/r;a=1.0_dp/(1.0_dp+v);b=v*a
+        acc=0.0_dp;acc2=0.0_dp;acc_log=0.0_dp;acc_square=0.0_dp
+        if (y<=512) then
+            do j=1,y-1
+                frac=real(j,dp)/(r+real(j,dp))
+                acc=acc+frac
+                acc2=acc2+frac*(r/(r+real(j,dp)))
+                acc_square=acc_square+frac*frac
+                acc_log=acc_log+log1p_safe(real(j,dp)/r)
+            end do
+        else
+            call large_count_sums(y,r,acc,acc2,acc_log,acc_square)
+        end if
+        rlog=r*log1p_safe(v)
+        if (v<=1.0_dp) then
+            c=log(mu)-log1p_safe(v)
+        else
+            c=log(r)-log1p_safe(1.0_dp/v)
+        end if
+        ll=acc_log+yy*c-log_gamma(yy+1.0_dp)-rlog
+        dur=(yy-mu)*a*b
+        duu=-mu*a-dur
+        if (v<=0.5_dp) then
+            c=-r*log1p_minus_x(v)
+            dr=-acc+(yy-mu)*b+c
+            drr=acc2-dur+c-mu*b
+        else
+            dr=yy*b+mu*a-acc-rlog
+            drr=acc2-dur+mu*a-rlog
+        end if
+        se=(yy-mu)*a+real(q,dp)*dr
+        sg=-dr
+        h11=duu+2.0_dp*real(q,dp)*dur+real(q*q,dp)*drr
+        h12=-dur-real(q,dp)*drr
+        h22=drr
+        if (v<=0.5_dp) then
+            haa=acc_square-(yy-mu)*b*b-r*curvature_term(v)
+        else
+            haa=acc_square-yy*b*b-mu*a*(2.0_dp+b)+2.0_dp*rlog
+        end if
+    end subroutine ordinary_nb_terms
+
+    pure real(dp) function curvature_term(v) result(out)
+        !! 2*(v-log(1+v))-v**2/(1+v), without cancellation at small v.
+        real(dp), intent(in) :: v
+        real(dp) :: power,term
+        integer :: k
+        if (v>0.25_dp) then
+            out=-2.0_dp*log1p_minus_x(v)-v*(v/(1.0_dp+v))
+        else
+            power=v**3;out=power/3.0_dp
+            do k=4,80
+                power=-power*v
+                term=power*real(k-2,dp)/real(k,dp)
+                out=out+term
+                if (abs(term)<=epsilon(1.0_dp)*abs(out)) exit
+            end do
+        end if
+    end function curvature_term
+
+    pure subroutine large_count_sums(y,r,acc,acc2,acc_log,acc_square)
+        !! Scaled harmonic sums via Euler-Maclaurin after shifting r >= 10.
+        !! The stable large-r formulas are also valid near the Poisson limit.
+        integer, intent(in) :: y
+        real(dp), intent(in) :: r
+        real(dp), intent(out) :: acc
+        real(dp), intent(out) :: acc2
+        real(dp), intent(out) :: acc_log
+        real(dp), intent(out) :: acc_square
+        real(dp), parameter :: coeff(7)=[1.0_dp/12.0_dp,-1.0_dp/120.0_dp,1.0_dp/252.0_dp, &
+            -1.0_dp/240.0_dp,1.0_dp/132.0_dp,-691.0_dp/32760.0_dp,1.0_dp/12.0_dp]
+        real(dp) :: rr,nn,s,h,lp,u,f2,f3,c,aa,bb,d,t,frac,cc
+        integer :: j,m,k
+        m=max(0,ceiling(10.0_dp-min(10.0_dp,r)))
+        rr=r+real(m,dp);nn=real(y-m,dp);s=nn/rr
+        lp=log1p_safe(s);u=1.0_dp/(1.0_dp+s);h=s*u
+        aa=-rr*log1p_minus_x(s)-0.5_dp*h
+        if (s<=0.25_dp) then
+            bb=rr*(log1p_minus_x(s)+s*h)
+        else
+            bb=rr*(lp-h)
+        end if
+        bb=bb-0.5_dp*u*h
+        cc=rr*curvature_term(s)-0.5_dp*h*h
+        ! d and t are digamma and trigamma differences, for small original r.
+        d=lp+0.5_dp*h/rr
+        t=h/rr+0.5_dp*h*(1.0_dp+u)/rr**2
+        do k=1,size(coeff)
+            f2=-expm1_safe(-real(2*k,dp)*lp)
+            f3=-expm1_safe(-real(2*k+1,dp)*lp)
+            c=coeff(k)*(1.0_dp/rr)**(2*k-1)
+            aa=aa-c*f2
+            bb=bb+c*(f2-real(2*k,dp)*f3)
+            cc=cc+c*(real(2*k,dp)*f3-2.0_dp*f2)
+            d=d+c*f2/rr
+            t=t+real(2*k,dp)*c*f3/rr**2
+        end do
+        if (m==0) then
+            acc=aa;acc2=bb;acc_square=cc
+            if (s<=0.25_dp) then
+                acc_log=log_gamma_ratio_scaled(r,real(y,dp))
+            else
+                acc_log=log_gamma_difference(r,real(y,dp))-real(y,dp)*log(r)
+            end if
+        else
+            acc=nn-r*d;acc2=r*(d-r*t)
+            acc_square=acc-acc2
+            acc_log=log_gamma_difference(rr,nn)-nn*log(r)
+            do j=0,m-1
+                frac=real(j,dp)/(r+real(j,dp))
+                acc=acc+frac;acc2=acc2+frac*r/(r+real(j,dp))
+                acc_square=acc_square+frac*frac
+                acc_log=acc_log+log1p_safe(real(j,dp)/r)
+            end do
+        end if
+    end subroutine large_count_sums
+
+    subroutine ordinary_evaluate(y,x,off,theta,p,ll,score,valid,information,llobs,sobs,raw_curvature)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: off(:)
+        real(dp), intent(in) :: theta(:)
+        integer, intent(in) :: p
+        real(dp), intent(out) :: ll
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        real(dp), allocatable, optional, intent(out) :: information(:,:)
+        real(dp), allocatable, optional, intent(out) :: llobs(:)
+        real(dp), allocatable, optional, intent(out) :: sobs(:,:)
+        real(dp), optional, intent(out) :: raw_curvature
+        real(dp), allocatable :: eta(:)
+        real(dp) :: mu,r,alpha,li,se,sg,h11,h12,h22,haa
+        integer :: n,k,i,j
+        n=size(y);k=size(x,2)
+        allocate(score(k+1));score=0.0_dp;ll=0.0_dp;valid=.false.
+        if (present(raw_curvature)) raw_curvature=0.0_dp
+        if (present(information)) then
+            allocate(information(k+1,k+1));information=0.0_dp
+        end if
+        if (present(llobs)) then
+            allocate(llobs(n));llobs=0.0_dp
+        end if
+        if (present(sobs)) then
+            allocate(sobs(n,k+1));sobs=0.0_dp
+        end if
+        if (n<1.or.k<1.or.size(x,1)/=n.or.size(off)/=n.or.size(theta)/=k+1) return
+        if ((p/=1.and.p/=2).or.any(y<0)) return
+        if (.not.all(ieee_is_finite(x)).or..not.all(ieee_is_finite(theta))) return
+        eta=matmul(x,theta(1:k))+off
+        if (.not.all(ieee_is_finite(eta))) return
+        if (any(abs(eta)>100.0_dp).or.abs(theta(k+1))>25.0_dp) return
+        alpha=exp(theta(k+1))
+        do i=1,n
+            mu=exp(eta(i));r=mu**(2-p)/alpha
+            call ordinary_nb_terms(y(i),mu,r,2-p,li,se,sg,h11,h12,h22,haa)
+            if (present(raw_curvature)) raw_curvature=raw_curvature+haa
+            ll=ll+li;score(1:k)=score(1:k)+se*x(i,:);score(k+1)=score(k+1)+sg
+            if (present(llobs)) llobs(i)=li
+            if (present(sobs)) then
+                sobs(i,1:k)=se*x(i,:);sobs(i,k+1)=sg/alpha
+            end if
+            if (present(information)) then
+                do j=1,k
+                    information(1:k,j)=information(1:k,j)-h11*x(i,j)*x(i,:)
+                end do
+                information(1:k,k+1)=information(1:k,k+1)-h12*x(i,:)
+                information(k+1,k+1)=information(k+1,k+1)-h22
+            end if
+        end do
+        if (present(information)) then
+            information(k+1,1:k)=information(1:k,k+1)
+            valid=all(ieee_is_finite(information))
+            if (.not.valid) return
+        end if
+        valid=ieee_is_finite(ll).and.all(ieee_is_finite(score))
+    end subroutine ordinary_evaluate
+
+    subroutine negative_binomial_p_score_obs(y,x,params,loglike_obs,score_obs,valid,p,offset,exposure)
+        !! Observation likelihood and raw [beta,alpha] score.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: params(:)
+        real(dp), allocatable, intent(out) :: loglike_obs(:)
+        real(dp), allocatable, intent(out) :: score_obs(:,:)
+        logical, intent(out) :: valid
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), allocatable :: off(:),theta(:),score(:)
+        real(dp) :: ll
+        integer :: k,power
+        k=size(x,2);valid=.false.
+        allocate(loglike_obs(size(y)),score_obs(size(y),k+1));loglike_obs=0.0_dp;score_obs=0.0_dp
+        if (size(params)/=k+1) return
+        if (.not.all(ieee_is_finite(params))) return
+        if (params(k+1)<=0.0_dp) return
+        power=2
+        if (present(p)) power=p
+        call create_offset(size(y),off,valid,offset,exposure)
+        if (.not.valid) return
+        theta=[params(1:k),log(params(k+1))]
+        call ordinary_evaluate(y,x,off,theta,power,ll,score,valid,llobs=loglike_obs,sobs=score_obs)
+    end subroutine negative_binomial_p_score_obs
+
+    subroutine negative_binomial_p_loglike_score(y,x,params,llf,score,valid,p,offset,exposure)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: params(:)
+        real(dp), intent(out) :: llf
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), allocatable :: obs(:),sobs(:,:)
+        call negative_binomial_p_score_obs(y,x,params,obs,sobs,valid,p,offset,exposure)
+        llf=sum(obs);score=sum(sobs,dim=1)
+    end subroutine negative_binomial_p_loglike_score
+
+    subroutine negative_binomial_p_information(y,x,params,information,valid,p,offset,exposure)
+        !! Exact observed negative Hessian, on the raw alpha scale.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: params(:)
+        real(dp), allocatable, intent(out) :: information(:,:)
+        logical, intent(out) :: valid
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), allocatable :: off(:),theta(:),score(:)
+        real(dp) :: ll,alpha,raw_curvature
+        integer :: k,power
+        k=size(x,2);valid=.false.
+        allocate(information(k+1,k+1));information=0.0_dp
+        if (size(params)/=k+1) return
+        if (.not.all(ieee_is_finite(params))) return
+        alpha=params(k+1)
+        if (alpha<=0.0_dp) return
+        power=2
+        if (present(p)) power=p
+        call create_offset(size(y),off,valid,offset,exposure)
+        if (.not.valid) return
+        theta=[params(1:k),log(alpha)]
+        call ordinary_evaluate(y,x,off,theta,power,ll,score,valid,information=information,raw_curvature=raw_curvature)
+        if (.not.valid) return
+        information(:,k+1)=information(:,k+1)/alpha
+        information(k+1,:)=information(k+1,:)/alpha
+        information(k+1,k+1)=raw_curvature/alpha**2
+    end subroutine negative_binomial_p_information
+
+    subroutine ordinary_poisson_start(y,x,off,beta)
+        !! Offset-aware Poisson IRLS initialization. No dependency on a fitted
+        !! truncated model, and a line search keeps means in the safe domain.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: off(:)
+        real(dp), intent(out) :: beta(:)
+        real(dp) :: eta(size(y)),mu(size(y)),trial_eta(size(y)),trial(size(beta)), &
+            score(size(beta)),step(size(beta)),info(size(beta),size(beta)),ll,new_ll,scale,c
+        integer :: j,k,it,ls
+        logical :: ok,accepted
+        k=size(beta);beta=0.0_dp
+        do j=1,k
+            c=x(1,j)
+            if (abs(c)>1.0e-12_dp.and.maxval(abs(x(:,j)-c))<1.0e-12_dp*max(1.0_dp,abs(c))) then
+                beta(j)=(log(sum(real(y,dp)))-log(sum(exp(off-maxval(off))))-maxval(off))/c
+                exit
+            end if
+        end do
+        eta=matmul(x,beta)+off
+        if (any(abs(eta)>100.0_dp)) return
+        mu=exp(eta);ll=sum(real(y,dp)*eta-mu)
+        do it=1,60
+            score=matmul(transpose(x),real(y,dp)-mu)
+            do j=1,k
+                info(:,j)=matmul(transpose(x),mu*x(:,j))
+            end do
+            call solve_spd(info,score,step,ok)
+            if (.not.ok) return
+            if (maxval(abs(step))<1.0e-8_dp) return
+            scale=1.0_dp;accepted=.false.
+            do ls=1,50
+                trial=beta+scale*step;trial_eta=matmul(x,trial)+off
+                if (all(abs(trial_eta)<=100.0_dp)) then
+                    new_ll=sum(real(y,dp)*trial_eta-exp(trial_eta))
+                    if (new_ll>=ll) then
+                        accepted=.true.;exit
+                    end if
+                end if
+                scale=scale*0.5_dp
+            end do
+            if (.not.accepted) return
+            beta=trial;eta=trial_eta;mu=exp(eta);ll=new_ll
+        end do
+    end subroutine ordinary_poisson_start
 
     subroutine optimize(y,x,off,theta,p,t,maxit,tolerance,iterations,gradnorm,success)
         !! Unconstrained BFGS in log-alpha coordinates, Armijo line search.

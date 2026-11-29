@@ -7,6 +7,10 @@ module statsmodels_zero_inflated_generalized_poisson
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
     use statsmodels_regression, only : ols, add_constant, regression_results
     use statsmodels_generalized_poisson, only : generalized_poisson_probabilities
+    use statsmodels_count_margins, only: inflation_link_valid, inflation_probability, inflation_terms, &
+        inflation_start, inflation_derivative, count_marginal_effects, add_count_marginal_inference, &
+        count_sandwich_covariance
+    use scifort_math, only: log1p_safe
     use scifort_linalg, only : cholesky_lower, solve_lower, linalg_status_success
     implicit none
     private
@@ -22,7 +26,11 @@ module statsmodels_zero_inflated_generalized_poisson
         real(dp), allocatable :: bse(:)              !! Wald standard errors
         real(dp), allocatable :: zvalues(:)          !! Wald z statistics
         real(dp), allocatable :: pvalues(:)          !! Two-sided normal p values
-        real(dp), allocatable :: cov_params(:,:)     !! Inverse observed information
+        real(dp), allocatable :: cov_params(:,:)     !! Selected covariance
+        real(dp), allocatable :: cov_params_nonrobust(:,:) !! Inverse observed information
+        real(dp), allocatable :: score_obs(:,:)      !! Fitted observation scores, for robust inference
+        character(len=10) :: cov_type="nonrobust"
+        character(len=6) :: inflation="logit"
         real(dp), allocatable :: fittedvalues(:)     !! Mixture E(Y) = (1-pi)*mu
         real(dp), allocatable :: fitted_variance(:)  !! Mixture variance
         real(dp), allocatable :: main_mean(:)        !! Generalized-Poisson mean mu
@@ -49,11 +57,12 @@ module statsmodels_zero_inflated_generalized_poisson
         procedure :: predict_inflation => zigp_predict_inflation
         procedure :: variance => zigp_predict_variance
         procedure :: predict_prob => zigp_predict_prob
+        procedure :: marginal_effects => zigp_marginal_effects
     end type zigp_results
 
 contains
     function zero_inflated_generalized_poisson_fit(y,x,exog_infl,p,offset,exposure, &
-        add_intercept,start_params,max_iter,tol) result(fit)
+        add_intercept,start_params,max_iter,tol,inflation,cov_type) result(fit)
         !! Fit ZIGP-1/ZIGP-2 by safeguarded Newton and BFGS steps.
         integer, intent(in) :: y(:)                     !! Nonnegative observed counts (n)
         real(dp), intent(in) :: x(:,:)                  !! Main count predictors (n,k)
@@ -65,16 +74,38 @@ contains
         real(dp), intent(in), optional :: start_params(:) !! [gamma(q), beta(k), alpha]
         integer, intent(in), optional :: max_iter      !! Maximum steps (default 400)
         real(dp), intent(in), optional :: tol           !! Max absolute score/n (default 1e-7)
+        character(len=*), intent(in), optional :: inflation !! logit (default) or probit
+        character(len=*), intent(in), optional :: cov_type !! nonrobust, HC0, HC1
         type(zigp_results) :: fit                       !! Fitted model
         type(regression_results) :: initial_fit
         real(dp), allocatable :: design(:,:),gate(:,:),off(:),theta(:),grad(:),info(:,:), &
-            covariance(:,:),mean(:)
+            covariance(:,:),mean(:),scores(:,:)
         real(dp) :: ll,tolerance,frac,pi_start,baseline_zero,scale
         integer :: n,k,q,m,cap,j,it
         logical :: ok,make_const,success
 
         n=size(y)
         fit%nobs=n
+        if (present(inflation)) then
+            if (.not.inflation_link_valid(inflation)) then
+                fit%message='inflation must be logit or probit'
+                return
+            end if
+            fit%inflation=inflation
+        end if
+        if (present(cov_type)) then
+            select case(cov_type)
+            case('nonrobust')
+                fit%cov_type='nonrobust'
+            case('HC0','hc0')
+                fit%cov_type='HC0'
+            case('HC1','hc1')
+                fit%cov_type='HC1'
+            case default
+                fit%message='cov_type must be nonrobust, HC0 or HC1'
+                return
+            end select
+        end if
         fit%message='Need count y(n), finite predictors x(n,k), with n >= 8'
         if (n<8.or.size(x,1)/=n.or.size(x,2)<1) return
         if (any(y<0).or.all(y==0).or.all(y>0).or..not.all(ieee_is_finite(x))) return
@@ -134,7 +165,7 @@ contains
             scale=sum(gate(:,j))/real(n,dp)
             if (abs(scale)<=1.0e-12_dp) cycle
             if (maxval(abs(gate(:,j)-scale))>1.0e-12_dp*max(1.0_dp,abs(scale))) cycle
-            theta(j)=log(pi_start/(1.0_dp-pi_start))/scale
+            theta(j)=inflation_start(pi_start,fit%inflation)/scale
             exit
         end do
         if (present(start_params)) then
@@ -143,12 +174,12 @@ contains
             if (.not.all(ieee_is_finite(start_params))) return
             theta=start_params
         end if
-        call zigp_evaluate(y,design,gate,off,fit%p,theta,ll,grad,info,ok)
+        call zigp_evaluate(y,design,gate,off,fit%p,theta,ll,grad,info,ok,inflation=fit%inflation)
         fit%message='Invalid initial zero-inflated GP likelihood or dispersion'
         if (.not.ok) return
-        call optimize_zigp(y,design,gate,off,fit%p,theta,cap,tolerance,it,success)
+        call optimize_zigp(y,design,gate,off,fit%p,theta,cap,tolerance,it,success,fit%inflation)
         fit%iterations=it
-        call zigp_evaluate(y,design,gate,off,fit%p,theta,ll,grad,info,ok)
+        call zigp_evaluate(y,design,gate,off,fit%p,theta,ll,grad,info,ok,inflation=fit%inflation)
         if (.not.ok) then
             fit%status=2
             fit%message='Likelihood became invalid during optimization'
@@ -168,14 +199,32 @@ contains
             return
         end if
         fit%params=theta
+        fit%cov_params_nonrobust=covariance
         fit%cov_params=covariance
-        fit%bse=sqrt([(covariance(j,j),j=1,m)])
+        if (fit%cov_type/='nonrobust') then
+            allocate(scores(n,m))
+            call zigp_evaluate(y,design,gate,off,fit%p,theta,ll,valid=ok, &
+                inflation=fit%inflation,score_obs=scores)
+            if (.not.ok) then
+                fit%status=3
+                fit%message='Nonfinite individual likelihood scores'
+                return
+            end if
+            fit%score_obs=scores
+            fit%cov_params=count_sandwich_covariance(covariance,scores,fit%cov_type)
+        end if
+        if (.not.all(ieee_is_finite(fit%cov_params)).or.any([(fit%cov_params(j,j)<=0.0_dp,j=1,m)])) then
+            fit%status=3
+            fit%message='Nonpositive or nonfinite covariance'
+            return
+        end if
+        fit%bse=sqrt([(fit%cov_params(j,j),j=1,m)])
         fit%zvalues=theta/fit%bse
         fit%pvalues=erfc(abs(fit%zvalues)/sqrt2)
         fit%main_mean=exp(matmul(design,theta(q+1:q+k))+off)
-        fit%inflation_prob=logistic_array(matmul(gate,theta(:q)))
-        fit%fittedvalues=(1.0_dp-fit%inflation_prob)*fit%main_mean
-        fit%fitted_variance=(1.0_dp-fit%inflation_prob)*fit%main_mean * &
+        fit%inflation_prob=inflation_probability(matmul(gate,theta(:q)),fit%inflation)
+        fit%fittedvalues=inflation_probability(-matmul(gate,theta(:q)),fit%inflation)*fit%main_mean
+        fit%fitted_variance=inflation_probability(-matmul(gate,theta(:q)),fit%inflation)*fit%main_mean * &
             ((1.0_dp+theta(m)*fit%main_mean**(fit%p-1))**2+fit%inflation_prob*fit%main_mean)
         fit%prob_zero=fit%inflation_prob+(1.0_dp-fit%inflation_prob)* &
             exp(-fit%main_mean/(1.0_dp+theta(m)*fit%main_mean**(fit%p-1)))
@@ -187,7 +236,8 @@ contains
         fit%message='OK'
     end function zero_inflated_generalized_poisson_fit
 
-    subroutine zigp_loglike_score(y,x,exog_infl,params,llf,score,valid,p,offset,exposure)
+    subroutine zigp_loglike_score(y,x,exog_infl,params,llf,score,valid,p,offset,exposure, &
+        inflation,score_obs,ll_obs)
         !! Evaluate sum of log-likelihood contributions and the analytic score.
         integer, intent(in) :: y(:)                   !! Count observations (n)
         real(dp), intent(in) :: x(:,:)                !! Count design (n,k)
@@ -199,6 +249,9 @@ contains
         integer, intent(in), optional :: p             !! Power 1 or 2
         real(dp), intent(in), optional :: offset(:)   !! Log-link offsets
         real(dp), intent(in), optional :: exposure(:) !! Exposure
+        character(len=*), intent(in), optional :: inflation
+        real(dp), allocatable, intent(out), optional :: score_obs(:,:)
+        real(dp), allocatable, intent(out), optional :: ll_obs(:)
         real(dp), allocatable :: off(:)
         integer :: power
         logical :: ok
@@ -210,10 +263,13 @@ contains
         allocate(score(size(params)))
         score=0.0_dp
         if (.not.ok) return
-        call zigp_evaluate(y,x,exog_infl,off,power,params,llf,score=score,valid=valid)
+        if (present(score_obs)) allocate(score_obs(size(y),size(params)))
+        if (present(ll_obs)) allocate(ll_obs(size(y)))
+        call zigp_evaluate(y,x,exog_infl,off,power,params,llf,score=score,valid=valid, &
+            inflation=inflation,score_obs=score_obs,ll_obs=ll_obs)
     end subroutine zigp_loglike_score
 
-    subroutine zigp_information(y,x,exog_infl,params,information,valid,p,offset,exposure)
+    subroutine zigp_information(y,x,exog_infl,params,information,valid,p,offset,exposure,inflation)
         !! Exact observed negative Hessian, not a finite-difference approximation.
         integer, intent(in) :: y(:)                       !! Counts (n)
         real(dp), intent(in) :: x(:,:)                    !! Main design
@@ -224,6 +280,7 @@ contains
         integer, intent(in), optional :: p                 !! GP power
         real(dp), intent(in), optional :: offset(:)       !! Log mean offset
         real(dp), intent(in), optional :: exposure(:)     !! Exposure
+        character(len=*), intent(in), optional :: inflation
         real(dp), allocatable :: off(:)
         real(dp) :: ll
         integer :: power
@@ -235,10 +292,10 @@ contains
         allocate(information(size(params),size(params)))
         information=0.0_dp
         if (.not.ok) return
-        call zigp_evaluate(y,x,exog_infl,off,power,params,ll,info=information,valid=valid)
+        call zigp_evaluate(y,x,exog_infl,off,power,params,ll,info=information,valid=valid,inflation=inflation)
     end subroutine zigp_information
 
-    subroutine zigp_evaluate(y,x,z,off,p,theta,ll,score,info,valid)
+    subroutine zigp_evaluate(y,x,z,off,p,theta,ll,score,info,valid,inflation,score_obs,ll_obs)
         !! Analytic mixture score/Hessian, including the structural-zero posterior.
         integer, intent(in) :: y(:)                 !! Counts (n)
         real(dp), intent(in) :: x(:,:)              !! Count design (n,k)
@@ -250,9 +307,13 @@ contains
         real(dp), intent(out), optional :: score(:) !! Joint score
         real(dp), intent(out), optional :: info(:,:) !! Joint observed information
         logical, intent(out) :: valid                !! True for finite admissible model
-        real(dp) :: alpha,eta,mu,yy,u,a,b,muq,logit,pi,log_gp,log_mix,log_1mpi,log_pi, &
+        character(len=*), intent(in), optional :: inflation
+        real(dp), intent(out), optional :: score_obs(:,:)
+        real(dp), intent(out), optional :: ll_obs(:)
+        real(dp) :: alpha,eta,mu,yy,u,a,b,muq,logit,log_gp,log_mix,log_1mpi,log_pi, &
             r,w,da(2),db(2),d2a(2,2),d2b(2,2),gp_score(2),gp_hess(2,2), &
-            d_gate,gate_curvature,hgp(2,2)
+            d_gate,gate_curvature,hgp(2,2),s1,s0,i1,i0,delta
+        character(len=6) :: link
         integer :: n,k,q,m,i,j,hj
         logical :: need_derivatives
         valid=.false.
@@ -274,8 +335,19 @@ contains
         if (present(info)) then
             if (size(info,1)/=m.or.size(info,2)/=m) return
         end if
+        link='logit'
+        if (present(inflation)) then
+            if (.not.inflation_link_valid(inflation)) return
+            link=inflation
+        end if
+        if (present(score_obs)) then
+            if (size(score_obs,1)/=n.or.size(score_obs,2)/=m) return
+        end if
+        if (present(ll_obs)) then
+            if (size(ll_obs)/=n) return
+        end if
         alpha=theta(m)
-        need_derivatives=present(score).or.present(info)
+        need_derivatives=present(score).or.present(info).or.present(score_obs)
         do i=1,n
             eta=dot_product(x(i,:),theta(q+1:q+k))+off(i)
             logit=dot_product(z(i,:),theta(:q))
@@ -289,9 +361,7 @@ contains
             b=mu+u*yy
             if (.not.ieee_is_finite(a).or..not.ieee_is_finite(b)) return
             if (a<=0.0_dp.or.b<=0.0_dp) return
-            pi=logistic(logit)
-            log_pi=-softplus(-logit)
-            log_1mpi=-softplus(logit)
+            call inflation_terms(logit,link,log_pi,log_1mpi,s1,s0,i1,i0,delta)
             log_gp=eta+(yy-1.0_dp)*log(b)-yy*log(a)-log_gamma(yy+1.0_dp)-b/a
             if (.not.ieee_is_finite(log_gp)) return
             if (y(i)==0) then
@@ -299,15 +369,18 @@ contains
                 ll=ll+log_mix
                 r=exp(log_pi-log_mix)
                 w=exp(log_1mpi+log_gp-log_mix)
-                d_gate=r-pi
-                gate_curvature=pi*(1.0_dp-pi)-r*w
+                d_gate=r*s1+w*s0
+                gate_curvature=r*i1+w*i0-r*w*delta**2
+                if (link=='logit') gate_curvature=i1-r*w
             else
-                ll=ll+log_1mpi+log_gp
+                log_mix=log_1mpi+log_gp
+                ll=ll+log_mix
                 r=0.0_dp
                 w=1.0_dp
-                d_gate=-pi
-                gate_curvature=pi*(1.0_dp-pi)
+                d_gate=s0
+                gate_curvature=i0
             end if
+            if (present(ll_obs)) ll_obs(i)=log_mix
             if (.not.need_derivatives) cycle
             da=[real(p-1,dp)*u,muq]
             db=[mu+real(p-1,dp)*u*yy,muq*yy]
@@ -316,6 +389,11 @@ contains
                 score(:q)=score(:q)+d_gate*z(i,:)
                 score(q+1:q+k)=score(q+1:q+k)+w*gp_score(1)*x(i,:)
                 score(m)=score(m)+w*gp_score(2)
+            end if
+            if (present(score_obs)) then
+                score_obs(i,:q)=d_gate*z(i,:)
+                score_obs(i,q+1:q+k)=w*gp_score(1)*x(i,:)
+                score_obs(i,m)=w*gp_score(2)
             end if
             if (.not.present(info)) cycle
             d2a=0.0_dp
@@ -354,16 +432,19 @@ contains
             info(m,m)=info(m,m)+hgp(2,2)
             if (y(i)==0) then
                 do j=1,q
-                    info(j,q+1:q+k)=info(j,q+1:q+k)+r*w*gp_score(1)*z(i,j)*x(i,:)
-                    info(q+1:q+k,j)=info(q+1:q+k,j)+r*w*gp_score(1)*x(i,:)*z(i,j)
-                    info(j,m)=info(j,m)+r*w*gp_score(2)*z(i,j)
-                    info(m,j)=info(m,j)+r*w*gp_score(2)*z(i,j)
+                    info(j,q+1:q+k)=info(j,q+1:q+k)+r*w*delta*gp_score(1)*z(i,j)*x(i,:)
+                    info(q+1:q+k,j)=info(q+1:q+k,j)+r*w*delta*gp_score(1)*x(i,:)*z(i,j)
+                    info(j,m)=info(j,m)+r*w*delta*gp_score(2)*z(i,j)
+                    info(m,j)=info(m,j)+r*w*delta*gp_score(2)*z(i,j)
                 end do
             end if
         end do
         if (.not.ieee_is_finite(ll)) return
         if (present(score)) then
             if (.not.all(ieee_is_finite(score))) return
+        end if
+        if (present(score_obs)) then
+            if (.not.all(ieee_is_finite(score_obs))) return
         end if
         if (present(info)) then
             if (.not.all(ieee_is_finite(info))) return
@@ -372,7 +453,7 @@ contains
         valid=.true.
     end subroutine zigp_evaluate
 
-    subroutine optimize_zigp(y,x,z,off,p,theta,maxit,tol,iterations,success)
+    subroutine optimize_zigp(y,x,z,off,p,theta,maxit,tol,iterations,success,inflation)
         !! Damped Newton with inverse BFGS fallback; Armijo backtracking.
         integer, intent(in) :: y(:)                  !! Observed counts
         real(dp), intent(in) :: x(:,:)               !! Main design
@@ -384,6 +465,7 @@ contains
         real(dp), intent(in) :: tol                  !! Score infinity tolerance / n
         integer, intent(out) :: iterations           !! Accepted steps
         logical, intent(out) :: success              !! True if gradient small
+        character(len=*), intent(in) :: inflation
         real(dp), allocatable :: mat(:,:),eye(:,:),info(:,:),g(:),gnew(:),trial(:),stepvec(:), &
             delta(:),direction(:),tmp(:,:)
         real(dp) :: ll,newll,fraction,ys,rho,deriv,gnorm
@@ -400,7 +482,7 @@ contains
         mat=eye/real(n,dp)
         iterations=0
         success=.false.
-        call zigp_evaluate(y,x,z,off,p,theta,ll,g,info,ok)
+        call zigp_evaluate(y,x,z,off,p,theta,ll,g,info,ok,inflation=inflation)
         if (.not.ok) return
         do it=1,maxit
             gnorm=maxval(abs(g))/real(n,dp)
@@ -423,7 +505,7 @@ contains
             accepted=.false.
             do tries=1,58
                 trial=theta+fraction*direction
-                call zigp_evaluate(y,x,z,off,p,trial,newll,valid=ok)
+                call zigp_evaluate(y,x,z,off,p,trial,newll,valid=ok,inflation=inflation)
                 if (ok) then
                     if (newll>=ll+1.0e-4_dp*fraction*deriv) then
                         accepted=.true.
@@ -436,7 +518,7 @@ contains
                 if (gnorm<=max(tol,5.0e-7_dp)) success=.true.
                 return
             end if
-            call zigp_evaluate(y,x,z,off,p,trial,newll,gnew,info,ok)
+            call zigp_evaluate(y,x,z,off,p,trial,newll,gnew,info,ok,inflation=inflation)
             if (.not.ok) return
             stepvec=trial-theta
             delta=gnew-g
@@ -528,36 +610,13 @@ contains
         ok=all(ieee_is_finite(off))
     end subroutine make_offset
 
-    pure elemental real(dp) function softplus(t) result(value)
-        real(dp), intent(in) :: t !! Real logit argument
-        value=max(t,0.0_dp)+log(1.0_dp+exp(-abs(t)))
-    end function softplus
-
-    pure elemental real(dp) function logistic(t) result(value)
-        real(dp), intent(in) :: t !! Real logit
-        if (t>=0.0_dp) then
-            value=1.0_dp/(1.0_dp+exp(-t))
-        else
-            value=exp(t)/(1.0_dp+exp(t))
-        end if
-    end function logistic
-
-    pure function logistic_array(eta) result(value)
-        real(dp), intent(in) :: eta(:) !! Vector of logits
-        real(dp) :: value(size(eta))  !! Probability vector
-        integer :: j
-        do j=1,size(eta)
-            value(j)=logistic(eta(j))
-        end do
-    end function logistic_array
-
     pure real(dp) function logaddexp(a,b) result(value)
         real(dp), intent(in) :: a !! Log of nonnegative left summand
         real(dp), intent(in) :: b !! Log of nonnegative right summand
-        value=max(a,b)+log(1.0_dp+exp(-abs(a-b)))
+        value=max(a,b)+log1p_safe(exp(-abs(a-b)))
     end function logaddexp
 
-    function zigp_probabilities(x,z,params,counts,p,offset,exposure,valid) result(prob)
+    function zigp_probabilities(x,z,params,counts,p,offset,exposure,valid,inflation) result(prob)
         !! ZIGP probability masses for arbitrary nonnegative integer counts.
         real(dp), intent(in) :: x(:,:)              !! Count design (n,k)
         real(dp), intent(in) :: z(:,:)              !! Inflation design (n,q)
@@ -567,8 +626,10 @@ contains
         real(dp), intent(in), optional :: offset(:) !! Log-link offsets (n)
         real(dp), intent(in), optional :: exposure(:) !! Exposures (n)
         logical, intent(out), optional :: valid     !! True when parameters admissible
+        character(len=*), intent(in), optional :: inflation
+        character(len=6) :: link
         real(dp), allocatable :: prob(:,:)          !! Probability matrix (n,m)
-        real(dp), allocatable :: off(:),pi(:),base(:,:),gp_params(:)
+        real(dp), allocatable :: off(:),pi(:),main_prob(:),base(:,:),gp_params(:)
         integer :: n,q,k,j,power
         logical :: ok
         n=size(x,1)
@@ -586,9 +647,15 @@ contains
         gp_params=params(q+1:)
         base=generalized_poisson_probabilities(x,gp_params,counts,power,offset,exposure,ok)
         if (.not.ok) return
-        pi=logistic_array(matmul(z,params(:q)))
+        link='logit'
+        if (present(inflation)) then
+            if (.not.inflation_link_valid(inflation)) return
+            link=inflation
+        end if
+        pi=inflation_probability(matmul(z,params(:q)),link)
+        main_prob=inflation_probability(-matmul(z,params(:q)),link)
         do j=1,size(counts)
-            prob(:,j)=(1.0_dp-pi)*base(:,j)
+            prob(:,j)=main_prob*base(:,j)
             if (counts(j)==0) prob(:,j)=prob(:,j)+pi
         end do
         if (present(valid)) valid=.true.
@@ -662,14 +729,15 @@ contains
         if (present(valid)) valid=.true.
     end function zigp_predict_main
 
-    function zigp_predict_inflation(self,xnew,exog_infl,offset,exposure,valid) result(result)
-        !! Predict probability of structural zero, logit link.
+    function zigp_predict_inflation(self,xnew,exog_infl,offset,exposure,valid,complement) result(result)
+        !! Predict structural zero probability (or its complement).
         class(zigp_results), intent(in) :: self !! Fitted model
         real(dp), intent(in) :: xnew(:,:)       !! Count predictors
         real(dp), intent(in), optional :: exog_infl(:,:) !! Gate predictors
         real(dp), intent(in), optional :: offset(:) !! New offset
         real(dp), intent(in), optional :: exposure(:) !! New exposure
         logical, intent(out), optional :: valid !! True on valid prediction
+        logical, intent(in), optional :: complement
         real(dp), allocatable :: result(:)     !! Structural-zero probability
         real(dp), allocatable :: design(:,:),gate(:,:),off(:)
         logical :: ok
@@ -678,7 +746,10 @@ contains
         if (present(valid)) valid=.false.
         call prediction_design(self,xnew,exog_infl,offset,exposure,design,gate,off,ok)
         if (.not.ok) return
-        result=logistic_array(matmul(gate,self%params(:self%n_infl)))
+        result=inflation_probability(matmul(gate,self%params(:self%n_infl)),self%inflation)
+        if (present(complement)) then
+            if (complement) result=inflation_probability(-matmul(gate,self%params(:self%n_infl)),self%inflation)
+        end if
         if (present(valid)) valid=.true.
     end function zigp_predict_inflation
 
@@ -693,9 +764,9 @@ contains
         real(dp), allocatable :: result(:),mu(:),pi(:)
         logical :: ok1,ok2
         mu=self%predict_main(xnew,exog_infl,offset,exposure,ok1)
-        pi=self%predict_inflation(xnew,exog_infl,offset,exposure,ok2)
+        pi=self%predict_inflation(xnew,exog_infl,offset,exposure,ok2,complement=.true.)
         result=0.0_dp*mu
-        if (ok1.and.ok2) result=(1.0_dp-pi)*mu
+        if (ok1.and.ok2) result=pi*mu
         if (present(valid)) valid=ok1.and.ok2
     end function zigp_predict
 
@@ -707,12 +778,13 @@ contains
         real(dp), intent(in), optional :: offset(:) !! New offset
         real(dp), intent(in), optional :: exposure(:) !! New exposure
         logical, intent(out), optional :: valid !! True on valid prediction
-        real(dp), allocatable :: result(:),mu(:),pi(:)
+        real(dp), allocatable :: result(:),mu(:),pi(:),main_prob(:)
         logical :: ok1,ok2
         mu=self%predict_main(xnew,exog_infl,offset,exposure,ok1)
         pi=self%predict_inflation(xnew,exog_infl,offset,exposure,ok2)
+        main_prob=self%predict_inflation(xnew,exog_infl,offset,exposure,ok2,complement=.true.)
         result=0.0_dp*mu
-        if (ok1.and.ok2) result=(1.0_dp-pi)*mu * &
+        if (ok1.and.ok2) result=main_prob*mu * &
             ((1.0_dp+self%params(size(self%params))*mu**(self%p-1))**2+pi*mu)
         if (present(valid)) valid=ok1.and.ok2
     end function zigp_predict_variance
@@ -733,7 +805,67 @@ contains
         if (present(valid)) valid=.false.
         call prediction_design(self,xnew,exog_infl,offset,exposure,design,gate,off,ok)
         if (.not.ok) return
-        prob=zigp_probabilities(design,gate,self%params,counts,self%p,off,valid=ok)
+        prob=zigp_probabilities(design,gate,self%params,counts,self%p,off,valid=ok,inflation=self%inflation)
         if (present(valid)) valid=ok
     end function zigp_predict_prob
+    function zigp_marginal_effects(self,xnew,exog_infl,offset,exposure,confidence_level, &
+        joint_count_columns,joint_gate_columns) result(eff)
+        !! Mean derivatives with exact delta-method Jacobians for both inflation links.
+        class(zigp_results), intent(in) :: self
+        real(dp), intent(in) :: xnew(:,:)
+        real(dp), intent(in), optional :: exog_infl(:,:)
+        real(dp), intent(in), optional :: offset(:)
+        real(dp), intent(in), optional :: exposure(:)
+        real(dp), intent(in), optional :: confidence_level
+        integer, intent(in), optional :: joint_count_columns(:)
+        integer, intent(in), optional :: joint_gate_columns(:)
+        type(count_marginal_effects) :: eff
+        real(dp), allocatable :: design(:,:),gate(:,:),off(:),mu(:),eta(:),pdf(:),curv(:),jc(:,:,:),jg(:,:,:)
+        integer :: n,k,q,m,j,h
+        logical :: ok
+        call prediction_design(self,xnew,exog_infl,offset,exposure,design,gate,off,ok)
+        if (.not.ok) error stop 'zigp marginal_effects: invalid prediction design'
+        n=size(design,1)
+        k=self%n_exog
+        q=self%n_infl
+        m=size(self%params)
+        mu=exp(matmul(design,self%params(q+1:q+k))+off)
+        eta=matmul(gate,self%params(:q))
+        pdf=inflation_derivative(eta,self%inflation)
+        if (self%inflation=='probit') then
+            curv=-eta*pdf
+        else
+            curv=pdf*(inflation_probability(-eta,self%inflation)-inflation_probability(eta,self%inflation))
+        end if
+        eff%mean=mu*inflation_probability(-eta,self%inflation)
+        eff%dmean_deta_count=eff%mean
+        eff%dmean_deta_gate=-mu*pdf
+        allocate(eff%dmean_dx_count(n,k),eff%dmean_dx_gate(n,q),jc(n,k,m),jg(n,q,m))
+        jc=0.0_dp
+        jg=0.0_dp
+        do j=1,k
+            eff%dmean_dx_count(:,j)=eff%mean*self%params(q+j)
+            do h=1,q
+                jc(:,j,h)=eff%dmean_deta_gate*gate(:,h)*self%params(q+j)
+            end do
+            do h=1,k
+                jc(:,j,q+h)=eff%dmean_dx_count(:,j)*design(:,h)
+                if (j==h) jc(:,j,q+h)=jc(:,j,q+h)+eff%mean
+            end do
+        end do
+        do j=1,q
+            eff%dmean_dx_gate(:,j)=eff%dmean_deta_gate*self%params(j)
+            do h=1,q
+                jg(:,j,h)=-mu*curv*gate(:,h)*self%params(j)
+                if (j==h) jg(:,j,h)=jg(:,j,h)+eff%dmean_deta_gate
+            end do
+            do h=1,k
+                jg(:,j,q+h)=eff%dmean_dx_gate(:,j)*design(:,h)
+            end do
+        end do
+        eff%ame_count=sum(eff%dmean_dx_count,dim=1)/real(n,dp)
+        eff%ame_gate=sum(eff%dmean_dx_gate,dim=1)/real(n,dp)
+        call add_count_marginal_inference(eff,self%cov_params,jc,jg,confidence_level, &
+            joint_count_columns,joint_gate_columns)
+    end function zigp_marginal_effects
 end module statsmodels_zero_inflated_generalized_poisson

@@ -5,11 +5,54 @@
 module statsmodels_proportion
     use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_value, ieee_quiet_nan, ieee_is_finite
+    use scifort_incomplete_beta, only : incomplete_beta_xy, log_beta_kernel
+    use scifort_math, only : log1p_safe, expm1_safe, negative_infinity, positive_infinity
+    use scifort_incomplete_gamma, only : gammaincc
+    use statsmodels_multitest, only : multitest_results, multipletests
+    use scifort_normal, only : accurate_normal_isf => normal_isf
     implicit none
     private
     integer, parameter :: dp = real64
     real(dp), parameter :: sqrt2 = 1.414213562373095048801688724209698_dp
     real(dp), parameter :: tiny_prob = 1.0e-14_dp
+    integer, parameter :: max_binomial_power_n = 100000000
+
+    type, public :: proportion_chisquare_result
+        integer :: status = 1
+        character(len=160) :: message = 'Not evaluated'
+        real(dp) :: statistic = 0.0_dp
+        real(dp) :: pvalue = 1.0_dp
+        integer :: df = 0
+        logical :: pooled = .true.
+        logical :: small_expected = .false.
+        real(dp), allocatable :: table(:,:)    !! Observed success/failure columns.
+        real(dp), allocatable :: expected(:,:) !! Expected success/failure columns.
+    end type proportion_chisquare_result
+
+    type, public :: proportion_pairwise_result
+        integer :: status = 1
+        character(len=160) :: message = 'Not evaluated'
+        integer :: ngroups = 0
+        integer :: control = 0                !! 0 for all pairs, otherwise 1-based control index.
+        integer :: maxiter = 1                !! Two-stage FDR iteration limit.
+        character(len=32) :: method = 'hs'
+        character(len=16) :: alternative = 'two-sided'
+        real(dp) :: alpha = 0.05_dp
+        integer, allocatable :: pairs(:,:)    !! (ncomparisons,2), 1-based group indices.
+        real(dp), allocatable :: difference(:) !! Proportion of second group minus first.
+        real(dp), allocatable :: statistic(:)  !! Pearson chi-square, one degree of freedom.
+        real(dp), allocatable :: pvalues_raw(:), pvalues_corrected(:)
+        logical, allocatable :: reject(:), informative(:), small_expected(:)
+    contains
+        procedure :: adjust => proportion_pairwise_adjust
+    end type proportion_pairwise_result
+
+    interface proportions_chisquare
+        module procedure proportions_chisquare_scalar
+        module procedure proportions_chisquare_common
+        module procedure proportions_chisquare_vector
+    end interface proportions_chisquare
+    public :: proportions_chisquare, proportions_chisquare_allpairs, proportions_chisquare_pairscontrol
 
     type, public :: proportion_interval_result
         integer :: status = 1
@@ -30,6 +73,32 @@ module statsmodels_proportion
         real(dp) :: variance = 0.0_dp
     end type
 
+    type, public :: binomial_rejection_result
+        integer :: status = 1
+        character(len=160) :: message = 'Not evaluated'
+        integer :: lower = -1
+        integer :: upper = 0
+        logical :: outside = .false. !! True: reject count <= lower or >= upper; otherwise inside inclusive interval.
+        logical :: empty = .true.
+    end type binomial_rejection_result
+
+    type, public :: binomial_power_result
+        integer :: status = 1
+        character(len=160) :: message = 'Not evaluated'
+        real(dp) :: power = 0.0_dp
+        integer :: lower = -1 !! Count limits, only defined when discrete is true.
+        integer :: upper = -1
+        real(dp) :: k_low = 0.0_dp !! Critical limit, counts for binom and proportions for norm.
+        real(dp) :: k_upp = 0.0_dp
+        real(dp) :: z_low = 0.0_dp
+        real(dp) :: z_upp = 0.0_dp
+        logical :: empty = .true.
+        logical :: discrete = .true.
+        character(len=8) :: dist = 'binom'
+    end type binomial_power_result
+
+    public :: binom_test_reject_interval, binom_tost_reject_interval, power_binom_tost, power_ztost_prop
+
     public :: proportion_confint, proportion_ztest, proportions_ztest, proportions_ztost
     public :: proportion_ztost, binom_test, binom_tost, proportion_effectsize
     public :: test_proportions_2indep, confint_proportions_2indep, tost_proportions_2indep
@@ -45,6 +114,330 @@ module statsmodels_proportion
         real(dp) :: gamma = 0.0_dp                   !! Sison-Glaz interpolating fraction
     end type multinomial_interval_result
 contains
+    function proportions_chisquare_scalar(count,nobs,value) result(res)
+        integer, intent(in) :: count
+        integer, intent(in) :: nobs
+        real(dp), intent(in), optional :: value
+        type(proportion_chisquare_result) :: res
+        res=proportions_chisquare_common([count],[nobs],value)
+    end function proportions_chisquare_scalar
+
+    function proportions_chisquare_common(count,nobs,value) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        real(dp), intent(in), optional :: value
+        type(proportion_chisquare_result) :: res
+        if (present(value)) then
+            res=proportion_chisquare_core(count,nobs,spread(value,1,size(count)))
+        else
+            res=proportion_chisquare_core(count,nobs)
+        end if
+    end function proportions_chisquare_common
+
+    function proportions_chisquare_vector(count,nobs,value) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        real(dp), intent(in) :: value(:)
+        type(proportion_chisquare_result) :: res
+        res=proportion_chisquare_core(count,nobs,value)
+    end function proportions_chisquare_vector
+
+    function proportion_chisquare_core(count,nobs,value) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        real(dp), intent(in), optional :: value(:)
+        type(proportion_chisquare_result) :: res
+        integer :: k,i,astat
+        integer(int64) :: total,success,failure
+        real(dp) :: p,q,ni,d,z,term
+        k=size(count)
+        res%pooled=.not.present(value)
+        if (k<1 .or. size(nobs)/=k) then
+            res%message='count and nobs must have the same nonzero size'
+            return
+        end if
+        if (any(nobs<=0) .or. any(count<0) .or. any(count>nobs)) then
+            res%message='Require 0 <= count <= nobs and nobs > 0'
+            return
+        end if
+        if (present(value)) then
+            if (size(value)/=k) then
+                res%message='value must contain one probability per group'
+                return
+            end if
+            if (.not.all(ieee_is_finite(value))) then
+                res%message='value must be finite'
+                return
+            end if
+            if (any(value<0.0_dp) .or. any(value>1.0_dp)) then
+                res%message='value must be in [0,1]'
+                return
+            end if
+        else if (k<2) then
+            res%message='A single sample requires a specified null proportion'
+            return
+        end if
+        allocate(res%table(k,2),res%expected(k,2),stat=astat)
+        if (astat/=0) then
+            res%message='Unable to allocate contingency tables'
+            return
+        end if
+        res%table(:,1)=real(count,dp)
+        res%table(:,2)=real(nobs-count,dp)
+        total=sum(int(nobs,int64))
+        success=sum(int(count,int64))
+        failure=total-success
+        p=real(success,dp)/real(total,dp)
+        q=real(failure,dp)/real(total,dp)
+        if (.not.present(value)) then
+            if (success>0 .and. failure>0) res%df=k-1
+        end if
+        do i=1,k
+            ni=real(nobs(i),dp)
+            if (present(value)) then
+                p=value(i)
+                q=1.0_dp-p
+            end if
+            res%expected(i,:)=[ni*p,ni*q]
+            if (p==0.0_dp .or. q==0.0_dp) then
+                ! A structural zero contributes no degrees of freedom. If a
+                ! forbidden outcome is observed, the specified null is impossible.
+                if ((p==0.0_dp .and. count(i)>0) .or. (q==0.0_dp .and. count(i)<nobs(i))) &
+                    res%statistic=positive_infinity(0.0_dp)
+                cycle
+            end if
+            if (present(value)) then
+                res%df=res%df+1
+                ! Use the rarer outcome to avoid subtracting almost equal counts.
+                if (p<=q) then
+                    d=real(count(i),dp)-ni*p
+                else
+                    d=ni*q-real(nobs(i)-count(i),dp)
+                end if
+            else
+                d=pooled_count_residual(count(i),nobs(i),success,total)
+            end if
+            z=d/sqrt(ni*p*q)
+            if (abs(z)>=sqrt(huge(1.0_dp))) then
+                res%statistic=positive_infinity(0.0_dp)
+            else if (ieee_is_finite(res%statistic)) then
+                term=z*z
+                if (term>huge(1.0_dp)-res%statistic) then
+                    res%statistic=positive_infinity(0.0_dp)
+                else
+                    res%statistic=res%statistic+term
+                end if
+            end if
+        end do
+        res%small_expected=any(res%expected<5.0_dp)
+        if (.not.ieee_is_finite(res%statistic)) then
+            res%pvalue=0.0_dp
+        else if (res%df==1) then
+            res%pvalue=erfc(sqrt(res%statistic/2.0_dp))
+        else if (res%df>1) then
+            res%pvalue=gammaincc(real(res%df,dp)/2.0_dp,res%statistic/2.0_dp)
+        end if
+        if (.not.ieee_is_finite(res%pvalue)) then
+            res%message='Chi-square tail evaluation failed'
+            return
+        end if
+        res%status=0
+        res%message='OK'
+        if (res%df==0) res%message='Degenerate null: no random variation'
+    end function proportion_chisquare_core
+
+    pure real(dp) function pooled_count_residual(count,nobs,success,total) result(d)
+        integer, intent(in) :: count
+        integer, intent(in) :: nobs
+        integer(int64), intent(in) :: success
+        integer(int64), intent(in) :: total
+        ! Exact integer cross-products when representable, before floating
+        ! conversion. In particular, all pairs of default 32-bit counts fit.
+        if (total<=huge(total)/int(nobs,int64)) then
+            d=real(int(count,int64)*total-int(nobs,int64)*success,dp)/real(total,dp)
+        else if (success<=total-success) then
+            d=real(count,dp)-real(nobs,dp)*(real(success,dp)/real(total,dp))
+        else
+            d=real(nobs,dp)*(real(total-success,dp)/real(total,dp))-real(nobs-count,dp)
+        end if
+    end function pooled_count_residual
+
+    function proportions_chisquare_allpairs(count,nobs,multitest_method,alpha,maxiter) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        character(len=*), intent(in), optional :: multitest_method
+        real(dp), intent(in), optional :: alpha
+        integer, intent(in), optional :: maxiter
+        type(proportion_pairwise_result) :: res
+        res=proportion_pairwise_core(count,nobs,0,'two-sided',multitest_method,alpha,maxiter)
+    end function proportions_chisquare_allpairs
+
+    function proportions_chisquare_pairscontrol(count,nobs,multitest_method,alternative,alpha,control,maxiter) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        character(len=*), intent(in), optional :: multitest_method
+        character(len=*), intent(in), optional :: alternative
+        real(dp), intent(in), optional :: alpha
+        integer, intent(in), optional :: control
+        integer, intent(in), optional :: maxiter
+        type(proportion_pairwise_result) :: res
+        integer :: ic
+        character(len=:), allocatable :: alt
+        ic=1
+        if (present(control)) ic=control
+        if (ic<1 .or. ic>size(count)) then
+            res%message='control must be a valid 1-based group index'
+            return
+        end if
+        alt='two-sided'
+        if (present(alternative)) alt=trim(adjustl(alternative))
+        res=proportion_pairwise_core(count,nobs,ic,alt,multitest_method,alpha,maxiter)
+    end function proportions_chisquare_pairscontrol
+
+    function proportion_pairwise_core(count,nobs,control,alternative,method,alpha,maxiter) result(res)
+        integer, intent(in) :: count(:)
+        integer, intent(in) :: nobs(:)
+        integer, intent(in) :: control
+        character(len=*), intent(in) :: alternative
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        integer, intent(in), optional :: maxiter
+        type(proportion_pairwise_result) :: res
+        type(multitest_results) :: corrected
+        integer :: k,m,i,j,t,astat
+        integer(int64) :: m64
+        real(dp) :: a
+        k=size(count)
+        res%ngroups=k
+        res%control=control
+        if (k<2 .or. size(nobs)/=k) then
+            res%message='At least two groups with matching count and nobs arrays are required'
+            return
+        end if
+        if (any(nobs<=0) .or. any(count<0) .or. any(count>nobs)) then
+            res%message='Require 0 <= count <= nobs and nobs > 0'
+            return
+        end if
+        a=0.05_dp
+        if (present(alpha)) a=alpha
+        if (.not.ieee_is_finite(a)) then
+            res%message='alpha must be finite and in (0,1)'
+            return
+        end if
+        if (a<=0.0_dp .or. a>=1.0_dp) then
+            res%message='alpha must be in (0,1)'
+            return
+        end if
+        res%alpha=a
+        if (present(maxiter)) res%maxiter=maxiter
+        select case(alternative)
+        case('two-sided','2s')
+            res%alternative='two-sided'
+        case('larger','l')
+            res%alternative='larger'
+        case('smaller','s')
+            res%alternative='smaller'
+        case default
+            res%message='Unknown alternative'
+            return
+        end select
+        if (control==0) then
+            m64=int(k,int64)*int(k-1,int64)/2_int64
+        else
+            m64=int(k-1,int64)
+        end if
+        if (m64>1000000_int64) then
+            res%message='At most 1000000 pairwise comparisons are supported'
+            return
+        end if
+        m=int(m64)
+        allocate(res%pairs(m,2),res%difference(m),res%statistic(m),res%pvalues_raw(m), &
+            res%informative(m),res%small_expected(m),stat=astat)
+        if (astat/=0) then
+            res%message='Unable to allocate pairwise results'
+            return
+        end if
+        t=0
+        if (control==0) then
+            do i=1,k-1
+                do j=i+1,k
+                    t=t+1
+                    call evaluate_pair(i,j,t)
+                end do
+            end do
+        else
+            do j=1,k
+                if (j==control) cycle
+                t=t+1
+                call evaluate_pair(control,j,t)
+            end do
+        end if
+        corrected=multipletests(res%pvalues_raw,alpha=a,method=method,maxiter=maxiter)
+        if (corrected%status/=0) then
+            res%message=corrected%message
+            return
+        end if
+        res%method=corrected%method
+        res%pvalues_corrected=corrected%pvalues_corrected
+        res%reject=corrected%reject
+        res%status=0
+        res%message='OK'
+    contains
+        subroutine evaluate_pair(i,j,t)
+            integer, intent(in) :: i
+            integer, intent(in) :: j
+            integer, intent(in) :: t
+            integer(int64) :: total,success,delta
+            real(dp) :: n1,n2,p,q,z
+            n1=real(nobs(i),dp)
+            n2=real(nobs(j),dp)
+            total=int(nobs(i),int64)+int(nobs(j),int64)
+            success=int(count(i),int64)+int(count(j),int64)
+            delta=int(count(j),int64)*int(nobs(i),int64)-int(count(i),int64)*int(nobs(j),int64)
+            res%pairs(t,:)=[i,j]
+            res%difference(t)=real(delta,dp)/(n1*n2)
+            res%informative(t)=success>0 .and. success<total
+            p=real(success,dp)/real(total,dp)
+            q=real(total-success,dp)/real(total,dp)
+            res%small_expected(t)=min(n1,n2)*min(p,q)<5.0_dp
+            res%statistic(t)=0.0_dp
+            res%pvalues_raw(t)=1.0_dp
+            if (.not.res%informative(t)) return
+            z=res%difference(t)/sqrt(p*q*(1.0_dp/n1+1.0_dp/n2))
+            res%statistic(t)=z*z
+            select case(res%alternative)
+            case('larger')
+                res%pvalues_raw(t)=normal_sf(z)
+            case('smaller')
+                res%pvalues_raw(t)=normal_cdf(z)
+            case default
+                res%pvalues_raw(t)=erfc(abs(z)/sqrt2)
+            end select
+        end subroutine evaluate_pair
+    end function proportion_pairwise_core
+
+    function proportion_pairwise_adjust(self,method,alpha,maxiter) result(res)
+        class(proportion_pairwise_result), intent(in) :: self
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        integer, intent(in), optional :: maxiter
+        type(multitest_results) :: res
+        character(len=:), allocatable :: meth
+        real(dp) :: a
+        integer :: it
+        if (self%status/=0 .or. .not.allocated(self%pvalues_raw)) then
+            res%message='A successful pairwise result is required'
+            return
+        end if
+        meth=trim(self%method)
+        if (present(method)) meth=method
+        a=self%alpha
+        if (present(alpha)) a=alpha
+        it=self%maxiter
+        if (present(maxiter)) it=maxiter
+        res=multipletests(self%pvalues_raw,alpha=a,method=meth,maxiter=it)
+    end function proportion_pairwise_adjust
+
     pure logical function valid_count(c,n)
         integer, intent(in) :: c          !! Observed successes, >=0
         integer, intent(in) :: n          !! Total trials, >0
@@ -171,21 +564,20 @@ contains
     end function
 
     pure real(dp) function binom_cdf(c,n,p) result(v)
-        integer, intent(in) :: c       !! Maximum count included
-        integer, intent(in) :: n       !! Number of trials
-        real(dp), intent(in) :: p      !! Probability of success
-        if (c<0) then
-            v=0.0_dp
-        else if (c>=n) then
-            v=1.0_dp
-        else if (p==0.0_dp) then
-            v=1.0_dp
-        else if (p==1.0_dp) then
-            v=0.0_dp
-        else
-            v=beta_cdf(1.0_dp-p,real(n-c,dp),real(c+1,dp))
-        end if
-    end function
+        integer, intent(in) :: c
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        real(dp) :: sf,lcdf,lsf
+        call binomial_tails(c,n,p,v,sf,lcdf,lsf)
+    end function binom_cdf
+
+    pure real(dp) function binom_sf(c,n,p) result(v)
+        integer, intent(in) :: c
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        real(dp) :: cdf,lcdf,lsf
+        call binomial_tails(c,n,p,cdf,v,lcdf,lsf)
+    end function binom_sf
 
     pure real(dp) function binom_pmf_log(c,n,p) result(v)
         integer, intent(in) :: c       !! Count of successes
@@ -200,6 +592,334 @@ contains
                 log_gamma(real(n-c+1,dp))+real(c,dp)*log(p)+real(n-c,dp)*log(1.0_dp-p)
         end if
     end function
+
+    ! Exact equal-tail regions and equivalence-test power.  Use the existing
+    ! SciFort incomplete-beta kernel with both complementary coordinates,
+    ! so that p much smaller than machine epsilon is not rounded away.
+    pure subroutine binomial_tails(k,n,p,cdf,sf,lcdf,lsf)
+        integer, intent(in) :: k
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        real(dp), intent(out) :: cdf
+        real(dp), intent(out) :: sf
+        real(dp), intent(out) :: lcdf
+        real(dp), intent(out) :: lsf
+        if (k<0 .or. (p==1.0_dp .and. k<n)) then
+            cdf=0.0_dp; sf=1.0_dp; lcdf=negative_infinity(0.0_dp); lsf=0.0_dp
+        else if (k>=n .or. p==0.0_dp) then
+            cdf=1.0_dp; sf=0.0_dp; lcdf=0.0_dp; lsf=negative_infinity(0.0_dp)
+        else if (k==0) then
+            lcdf=real(n,dp)*log1p_safe(-p)
+            cdf=exp(lcdf); sf=-expm1_safe(lcdf)
+            lsf=log1p_safe(-cdf)
+            if (sf<0.5_dp .and. sf>0.0_dp) lsf=log(sf)
+        else if (k==n-1) then
+            lsf=real(n,dp)*log(p)
+            sf=exp(lsf); cdf=-expm1_safe(lsf)
+            lcdf=log1p_safe(-sf)
+            if (cdf<0.5_dp .and. cdf>0.0_dp) lcdf=log(cdf)
+        else
+            call incomplete_beta_xy(real(k,dp)+1.0_dp,real(n-k,dp),p,1.0_dp-p,sf,cdf,lsf,lcdf)
+            cdf=max(0.0_dp,min(1.0_dp,cdf)); sf=max(0.0_dp,min(1.0_dp,sf))
+        end if
+    end subroutine binomial_tails
+
+    pure logical function valid_probability(p) result(ok)
+        real(dp), intent(in) :: p
+        ok=.false.
+        if (ieee_is_finite(p)) ok=p>=0.0_dp .and. p<=1.0_dp
+    end function valid_probability
+
+    pure logical function valid_power_inputs(n,alpha) result(ok)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: alpha
+        ok=.false.
+        if (.not.ieee_is_finite(alpha)) return
+        ok=n>0 .and. n<=max_binomial_power_n .and. alpha>=1.0e-300_dp .and. alpha<1.0_dp
+    end function valid_power_inputs
+
+    pure logical function tail_at_most(logtail,logalpha) result(ok)
+        real(dp), intent(in) :: logtail
+        real(dp), intent(in) :: logalpha
+        ! A few ulps of tolerance at mathematically exact discrete ties.
+        ok=logtail<=logalpha+32.0_dp*epsilon(1.0_dp)*abs(logalpha)
+    end function tail_at_most
+
+    pure integer function lower_reject(n,p,alpha,strict) result(k)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        real(dp), intent(in) :: alpha
+        logical, intent(in) :: strict
+        integer :: lo,hi,mid
+        real(dp) :: cdf,sf,lcdf,lsf,la
+        logical :: reject
+        la=log(alpha); lo=-1; hi=n
+        do while (hi-lo>1)
+            mid=lo+(hi-lo)/2
+            call binomial_tails(mid,n,p,cdf,sf,lcdf,lsf)
+            if (strict) then
+                reject=lcdf<la-32.0_dp*epsilon(1.0_dp)*abs(la)
+            else
+                reject=tail_at_most(lcdf,la)
+            end if
+            if (reject) then
+                lo=mid
+            else
+                hi=mid
+            end if
+        end do
+        k=lo
+    end function lower_reject
+
+    pure integer function upper_reject(n,p,alpha) result(k)
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        real(dp), intent(in) :: alpha
+        integer :: lo,hi,mid
+        real(dp) :: cdf,sf,lcdf,lsf,la
+        la=log(alpha); lo=0; hi=n+1
+        do while (hi-lo>1)
+            mid=lo+(hi-lo)/2
+            call binomial_tails(mid-1,n,p,cdf,sf,lcdf,lsf)
+            if (tail_at_most(lsf,la)) then
+                hi=mid
+            else
+                lo=mid
+            end if
+        end do
+        k=hi
+    end function upper_reject
+
+    pure function binom_test_reject_interval(value,nobs,alpha,alternative,statsmodels_compat) result(res)
+        !! Equal-tail binomial rejection region, not the probability-ordered two-sided test.
+        real(dp), intent(in) :: value
+        integer, intent(in) :: nobs
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        logical, intent(in), optional :: statsmodels_compat !! Strict lower-tail convention of statsmodels
+        type(binomial_rejection_result) :: res
+        real(dp) :: a
+        logical :: strict
+        character(len=16) :: alt
+        a=0.05_dp; if (present(alpha)) a=alpha
+        if (.not.valid_power_inputs(nobs,a) .or. .not.valid_probability(value)) then
+            res%message='Invalid nobs, alpha or null probability'; return
+        end if
+        strict=.false.; if (present(statsmodels_compat)) strict=statsmodels_compat
+        alt='two-sided'; if (present(alternative)) alt=alternative
+        res%lower=-1; res%upper=nobs+1; res%outside=.true.
+        select case(trim(alt))
+        case('two-sided','2s')
+            res%lower=lower_reject(nobs,value,0.5_dp*a,strict)
+            res%upper=upper_reject(nobs,value,0.5_dp*a)
+        case('smaller','s')
+            res%lower=lower_reject(nobs,value,a,strict)
+        case('larger','l')
+            res%upper=upper_reject(nobs,value,a)
+        case default
+            res%message='Unknown alternative'; return
+        end select
+        res%empty=res%lower<0 .and. res%upper>nobs
+        res%status=0; res%message='OK'
+    end function binom_test_reject_interval
+
+    pure function binom_tost_reject_interval(low,upp,nobs,alpha,statsmodels_compat) result(res)
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        integer, intent(in) :: nobs
+        real(dp), intent(in), optional :: alpha
+        logical, intent(in), optional :: statsmodels_compat
+        type(binomial_rejection_result) :: res
+        real(dp) :: a
+        logical :: strict
+        a=0.05_dp; if (present(alpha)) a=alpha
+        if (.not.valid_power_inputs(nobs,a)) then
+            res%message='Invalid nobs or alpha'; return
+        end if
+        if (.not.valid_probability(low) .or. .not.valid_probability(upp)) then
+            res%message='Equivalence limits must be probabilities'; return
+        end if
+        if (low>=upp) then
+            res%message='Equivalence limits must satisfy low < upp'; return
+        end if
+        strict=.false.; if (present(statsmodels_compat)) strict=statsmodels_compat
+        res%outside=.false.
+        res%lower=upper_reject(nobs,low,a)
+        res%upper=lower_reject(nobs,upp,a,strict)
+        res%empty=res%lower>res%upper
+        res%status=0; res%message='OK'
+    end function binom_tost_reject_interval
+
+    pure real(dp) function binomial_interval_probability(lo,hi,n,p) result(power)
+        integer, intent(in) :: lo
+        integer, intent(in) :: hi
+        integer, intent(in) :: n
+        real(dp), intent(in) :: p
+        integer :: l,u
+        real(dp) :: fl,sl,fu,su,lfl,lsl,lfu,lsu,large,small,llarge,lsmall
+        l=max(0,lo); u=min(n,hi)
+        power=0.0_dp
+        if (l>u) return
+        if (p==0.0_dp) then
+            if (l==0) power=1.0_dp
+            return
+        else if (p==1.0_dp) then
+            if (u==n) power=1.0_dp
+            return
+        end if
+        if (l==u) then
+            ! PMF via the beta density kernel, avoiding cancellation of CDFs.
+            power=exp(log_beta_kernel(real(l,dp)+1.0_dp,real(n-l,dp)+1.0_dp,p,1.0_dp-p) &
+                -log(p)-log1p_safe(-p)-log(real(n,dp)+1.0_dp))
+            power=min(1.0_dp,power)
+            return
+        end if
+        call binomial_tails(l-1,n,p,fl,sl,lfl,lsl)
+        call binomial_tails(u,n,p,fu,su,lfu,lsu)
+        if (fu<=sl) then
+            large=fu; small=fl; llarge=lfu; lsmall=lfl
+        else
+            large=sl; small=su; llarge=lsl; lsmall=lsu
+        end if
+        if (large<=0.0_dp) return
+        if (small<=0.0_dp) then
+            power=large
+        else
+            power=large*(-expm1_safe(min(0.0_dp,lsmall-llarge)))
+        end if
+        power=max(0.0_dp,min(1.0_dp,power))
+    end function binomial_interval_probability
+
+    pure function power_binom_tost(low,upp,nobs,p_alt,alpha,statsmodels_compat) result(res)
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        integer, intent(in) :: nobs
+        real(dp), intent(in), optional :: p_alt
+        real(dp), intent(in), optional :: alpha
+        logical, intent(in), optional :: statsmodels_compat
+        type(binomial_power_result) :: res
+        type(binomial_rejection_result) :: region
+        real(dp) :: p
+        region=binom_tost_reject_interval(low,upp,nobs,alpha,statsmodels_compat)
+        if (region%status/=0) then
+            res%message=region%message; return
+        end if
+        p=0.5_dp*(low+upp); if (present(p_alt)) p=p_alt
+        if (.not.valid_probability(p)) then
+            res%message='Alternative probability must be in [0,1]'; return
+        end if
+        res%lower=region%lower; res%upper=region%upper
+        res%k_low=real(region%lower,dp); res%k_upp=real(region%upper,dp)
+        res%empty=region%empty; res%discrete=.true.; res%dist='binom'
+        res%power=binomial_interval_probability(region%lower,region%upper,nobs,p)
+        res%z_low=nan_value(); res%z_upp=nan_value()
+        if (p>0.0_dp .and. p<1.0_dp) then
+            res%z_low=(res%k_low-real(nobs,dp)*p)/(sqrt(real(nobs,dp))*sqrt(p)*sqrt(1.0_dp-p))
+            res%z_upp=(res%k_upp-real(nobs,dp)*p)/(sqrt(real(nobs,dp))*sqrt(p)*sqrt(1.0_dp-p))
+        end if
+        res%status=0; res%message='OK'
+    end function power_binom_tost
+
+    pure function power_ztost_prop(low,upp,nobs,p_alt,alpha,dist,variance_prop,discrete, &
+        continuity,critval_continuity,continuity_upper,statsmodels_compat) result(res)
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        integer, intent(in) :: nobs
+        real(dp), intent(in) :: p_alt
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: dist
+        real(dp), intent(in), optional :: variance_prop
+        logical, intent(in), optional :: discrete
+        real(dp), intent(in), optional :: continuity
+        real(dp), intent(in), optional :: critval_continuity
+        real(dp), intent(in), optional :: continuity_upper
+        logical, intent(in), optional :: statsmodels_compat !! Upstream truncation of upper count bound
+        type(binomial_power_result) :: res
+        real(dp) :: a,n,crit,vl,vu,sd,cl,cu,cc,kl,ku,zl,zu
+        integer(int64) :: il,iu
+        logical :: disc,compat
+        character(len=8) :: distribution
+        a=0.05_dp; if (present(alpha)) a=alpha
+        if (.not.valid_power_inputs(nobs,a)) then
+            res%message='Invalid nobs or alpha'; return
+        end if
+        if (.not.valid_probability(low) .or. .not.valid_probability(upp) .or. .not.valid_probability(p_alt)) then
+            res%message='Invalid probability'; return
+        end if
+        if (low>=upp) then
+            res%message='Equivalence limits must satisfy low < upp'; return
+        end if
+        distribution='norm'; if (present(dist)) distribution=dist
+        if (distribution/='norm' .and. distribution/='binom') then
+            res%message='Distribution must be norm or binom'; return
+        end if
+        if (distribution=='norm' .and. (p_alt==0.0_dp .or. p_alt==1.0_dp)) then
+            res%message='Normal power requires an interior alternative probability'; return
+        end if
+        disc=.true.; if (present(discrete)) disc=discrete
+        disc=disc .or. distribution=='binom'
+        compat=.false.; if (present(statsmodels_compat)) compat=statsmodels_compat
+        cl=0.0_dp; if (present(continuity)) cl=continuity
+        cu=cl; if (present(continuity_upper)) cu=continuity_upper
+        cc=0.0_dp; if (present(critval_continuity)) cc=critval_continuity
+        if (.not.all(ieee_is_finite([cl,cu,cc]))) then
+            res%message='Nonfinite continuity correction'; return
+        end if
+        if (max(abs(cl),abs(cu),abs(cc))>1.0e9_dp) then
+            res%message='Continuity correction exceeds 1e9'; return
+        end if
+        vl=sqrt(low)*sqrt(1.0_dp-low); vu=sqrt(upp)*sqrt(1.0_dp-upp)
+        if (present(variance_prop)) then
+            if (.not.valid_probability(variance_prop)) then
+                res%message='Invalid variance proportion'; return
+            end if
+            vl=sqrt(variance_prop)*sqrt(1.0_dp-variance_prop); vu=vl
+        end if
+        n=real(nobs,dp); crit=accurate_normal_isf(a)
+        kl=low+crit*vl/sqrt(n); ku=upp-crit*vu/sqrt(n)
+        res%dist=distribution; res%discrete=disc
+        if (disc) then
+            il=ceiling(kl*n+0.5_dp*cc,kind=int64)
+            if (compat) then
+                iu=int(ku*n-0.5_dp*cc,kind=int64)
+            else
+                iu=floor(ku*n-0.5_dp*cc,kind=int64)
+            end if
+            res%k_low=real(il,dp); res%k_upp=real(iu,dp)
+            res%lower=int(max(-1_int64,min(int(nobs,int64)+1_int64,il)))
+            res%upper=int(max(-1_int64,min(int(nobs,int64)+1_int64,iu)))
+            res%empty=max(0_int64,il)>min(int(nobs,int64),iu)
+            kl=real(il,dp)/n; ku=real(iu,dp)/n
+        else
+            res%empty=kl>ku
+        end if
+        if (distribution=='norm') then
+            res%k_low=kl; res%k_upp=ku
+        else
+            cl=0.0_dp; cu=0.0_dp ! Normal probability correction is irrelevant for binomial power.
+        end if
+        res%z_low=nan_value(); res%z_upp=nan_value()
+        zl=0.0_dp; zu=0.0_dp
+        if (p_alt>0.0_dp .and. p_alt<1.0_dp) then
+            sd=sqrt(p_alt)*sqrt(1.0_dp-p_alt)/sqrt(n)
+            zl=(kl-p_alt-0.5_dp*cl/n)/sd
+            zu=(ku-p_alt+0.5_dp*cu/n)/sd
+            res%z_low=zl; res%z_upp=zu
+        end if
+        if (.not.res%empty) then
+            if (distribution=='binom') then
+                res%power=binomial_interval_probability(res%lower,res%upper,nobs,p_alt)
+            else if (zu>zl) then
+                if (zl>=0.0_dp) then
+                    res%power=normal_sf(zl)-normal_sf(zu)
+                else
+                    res%power=normal_cdf(zu)-normal_cdf(zl)
+                end if
+                res%power=max(0.0_dp,min(1.0_dp,res%power))
+            end if
+        end if
+        res%status=0; res%message='OK'
+    end function power_ztost_prop
 
     function binom_test(count,nobs,prop,alternative) result(res)
         integer, intent(in) :: count             !! Number of successes
@@ -220,7 +940,7 @@ contains
         alt='two-sided'; if (present(alternative)) alt=alternative
         select case(trim(alt))
         case('larger','l')
-            res%pvalue=1.0_dp-binom_cdf(count-1,nobs,p)
+            res%pvalue=binom_sf(count-1,nobs,p)
         case('smaller','s')
             res%pvalue=binom_cdf(count,nobs,p)
         case('two-sided','2s')

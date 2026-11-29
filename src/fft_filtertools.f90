@@ -10,6 +10,7 @@ module statsmodels_fft_filtertools
     private
     integer, parameter :: dp = real64
     public :: fftconvolve3, fftconvolveinv
+    public :: fft1d, nextpow2 ! low-level shared radix-2 implementation
 
     interface fftconvolve3
         module procedure fftconvolve3_real_1d
@@ -324,6 +325,7 @@ contains
             do start=1,n,width
                 factor=cmplx(1.0_dp,0.0_dp,kind=dp)
                 do k=0,half-1
+                    if (k>0 .and. mod(k,64)==0) factor=cmplx(cos(angle*k),sin(angle*k),kind=dp)
                     u=a(start+k)
                     v=a(start+k+half)*factor
                     a(start+k)=u+v

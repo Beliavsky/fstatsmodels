@@ -1,6 +1,129 @@
 ! SPDX-License-Identifier: MIT
 ! Convenience umbrella module for the initial statsmodels Fortran port.
 module statsmodels
+    use statsmodels_arfima, only : fractional_filter, fractional_difference, fractional_integrate, &
+        arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
+        arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
+        arfima_filter_results, arfima_forecast_results, fractional_periodogram_results, long_memory_results, &
+        arfima_success, arfima_invalid, arfima_numerical, arfima_budget
+    use statsmodels_blocked_rank, only : friedman_test, iman_davenport, kendall_w, quade_test, skillings_mack, &
+        blocked_rank_results, blocked_rank_posthoc, blocked_posthoc_results, blocked_rank_success, &
+        blocked_rank_invalid, blocked_rank_degenerate, blocked_rank_budget, blocked_rank_numerical
+    use statsmodels_rank_multicomp, only : kruskal_wallis, kruskal_wallis_results, &
+        rank_multiple_comparisons, rank_multicomp_results, dunn_test, conover_test, nemenyi_test, &
+        rank_multi_success, rank_multi_invalid, rank_multi_degenerate, rank_multi_budget
+    use statsmodels_additive_backfit, only : additive_model_fit, gam_backfit_fit, &
+        additive_backfit_results, additive_backfit_prediction, backfit_success, backfit_invalid, &
+        backfit_numerical, backfit_budget
+    use statsmodels_smoothing_spline, only : smoothing_spline_fit, smoothing_spline_results, &
+        smoothing_spline_prediction, spline_success, spline_invalid, spline_numerical, spline_budget
+    use statsmodels_polynomial_smoothers, only : poly_smoother_fit, kernel_smoother_fit, &
+        local_polynomial_predict, local_polynomial_cv, poly_smoother_results, kernel_smoother_results, &
+        smoother_prediction, smoother_kernel_callback, smoother_success, smoother_invalid, &
+        smoother_rank_deficient, smoother_no_support, smoother_numerical
+    use statsmodels_mixed_logit, only : mixed_logit_draws, mixed_logit_evaluate, mixed_logit_predict, &
+        mixed_logit_fit, mixed_logit_nparams, mixed_logit_evaluation, mixed_logit_prediction, mixed_logit_results, &
+        mixed_logit_success, mixed_logit_budget, mixed_logit_invalid, mixed_logit_numerical
+    use statsmodels_latent_class_logit, only : latent_class_logit_fit, latent_class_logit_evaluate, &
+        latent_class_logit_predict, latent_class_logit_select, latent_logit_results, latent_logit_prediction, &
+        latent_logit_evaluation, latent_logit_selection, latent_logit_success, latent_logit_budget, &
+        latent_logit_invalid, latent_logit_numerical
+    use statsmodels_nested_logit, only : nested_logit_fit, nested_logit_evaluate, nested_logit_predict, &
+        nested_logit_results, nested_logit_prediction, nested_logit_success, nested_logit_budget, &
+        nested_logit_invalid, nested_logit_numerical
+    use statsmodels_subset_multicomp, only : homogeneous_subsets, stepdown, range_stepdown, &
+        subset_comparison_results, set_partition, set_remove_subs, subset_partition_results, &
+        compact_group_labels, compact_group_results, subset_success, subset_invalid, subset_budget
+    use statsmodels_runs_exact, only : runs_distribution, total_runs_prob, runs_prob, success_runs_prob, &
+        longest_run_results, longest_run_probability, longest_run_cdf, longest_run_sf, &
+        exact_runs_test_results, runstest_exact, exact_runs_success, exact_runs_invalid, exact_runs_budget
+    use statsmodels_multicontrast, only : multicontrast_pvalues, simultaneous_contrasts, multicontrast_results, &
+        max_t_success, max_t_budget, max_t_invalid
+    use statsmodels_contrast_tools, only : contrast_allpairs, contrast_all_one, contrast_diff_mean, &
+        contrast_labels, dummy_1d, dummy_product, dummy_nested, dummy_limits, groupmean_d, &
+        contrast_product, factorial_contrasts, dummy_transform, dummy_transform_fit, two_way_fit, two_way_results
+    use statsmodels_empirical_histogram, only : empiricalcdf, plotting_positions, plotting_positions_w1d, meppf, &
+        quantiles, scoreatpercentile, percentileofscore, edf_normal_inverse_transformed, &
+        histdist, histdist_from_counts, histogram_distribution, optimize_binning
+    use statsmodels_arma_fft, only : arma_fft_spectrum, arma_frequency_response, arma_fft_acovf, &
+        arma_fft_filter, arma_fft_simulate, arma_spectrum_results, arma_fft_covariance_results, &
+        arma_fft_filter_results, arma_fft_success, arma_fft_invalid, arma_fft_nonstationary, &
+        arma_fft_numerical, arma_fft_budget
+    use statsmodels_varma_filter, only : varma_recursion_results, varma_filter, var_filter, &
+        varma_legacy_filter, var_legacy_filter, varma_simulate, varma_forecast, varma_irf, &
+        varma_forecast_cov, matrix_lag_product, matrix_lag_left_divide, varma_success, varma_invalid, varma_overflow
+    use statsmodels_movstat, only : movmean, movmoment, movvar, movorder
+    use statsmodels_gaussian_mixture, only : gaussian_mixture_fit, gaussian_mixture_select, &
+        gaussian_mixture_results, gaussian_mixture_selection, gmmix_success, gmmix_budget, gmmix_invalid, gmmix_singular
+    use statsmodels_mv_elliptical_fit, only : mvnormal_fit, mvt_fit, mv_elliptical_fit, mv_elliptical_fit_results, &
+        mv_fit_success, mv_fit_budget, mv_fit_invalid, mv_fit_singular
+    use statsmodels_mv_elliptical, only : mv_elliptical_distribution, mvnormal, mvt
+    use statsmodels_kernel_regression_significance, only : test_regcoef, test_regcoef_c, test_regcoef_d, &
+        regcoef_results, regcoef_success, regcoef_invalid, regcoef_degenerate, regcoef_budget
+    use statsmodels_functional_form, only : test_fform, fform_statistic, fform_results, &
+        fform_estimator_callback, fform_predict_callback, fform_success, fform_invalid, &
+        fform_degenerate, fform_fit_failed, fform_budget
+    use statsmodels_semiparametric, only : semilinear_fit, partially_linear_fit, single_index_fit, single_index_cv, &
+        semilinear_results, single_index_results, semiparametric_prediction
+    use statsmodels_gof_continuous, only : continuous_gof, continuous_gof_uniform, continuous_gof_results, gof_bootstrap, &
+        gof_cdf_callback, gof_logtails_callback, gof_bootstrap_callback, gof_ks_one_sf, gof_asymptotic_sf, &
+        gof_dplus, gof_dminus, gof_d, gof_kuiper, gof_cvm, gof_watson, gof_circular, gof_ad, gof_nstats, &
+        gof_stat_names, gof_cont_success, gof_cont_invalid, gof_cont_bootstrap_failed, asquare
+    use statsmodels_otherdist, only : parametric_mixture_distribution, clipped_continuous_distribution, &
+        mixture_pmf_callback, mixture_component_builder, mixture_success, mixture_invalid, mixture_cutoff, mixture_budget
+    use statsmodels_quantize, only : probability_grid_axis, probability_grid_results, prob_mv_grid, &
+        prob_quantize_cdf, prob_bv_rectangle, quantize_cdf_callback, quantize_bivariate_cdf_callback, &
+        quantize_rectangle_callback, quantize_success, quantize_invalid, quantize_invalid_probability, quantize_budget
+    use statsmodels_mv_measures, only : gaussian_kde_fit, gaussian_kde_results, &
+        kde_information_results, binned_information_results, mutualinfo_kde, mutualinfo_kde_fit, &
+        mutualinfo_kde_2sample, mutualinfo_kde_2sample_fit, mutualinfo_binned, mutualinfo_binned_fit
+    use statsmodels_order_statistics, only : order_statistic_distribution, order_statistic_scalar_callback, &
+        order_statistic_logtails_callback, order_statistic_logtails, order_statistic_logdensity
+    use statsmodels_genpareto, only : genpareto_pdf, genpareto_logpdf, genpareto_cdf, genpareto_sf, &
+        genpareto_logcdf, genpareto_logsf, genpareto_ppf, genpareto_isf, genpareto_moment, genpareto_entropy, &
+        genpareto_rvs, genpareto2_pdf, genpareto2_logpdf, genpareto2_cdf, genpareto2_sf, genpareto2_ppf, &
+        genpareto2_isf, paramstopot, paramsfrompot, meanexcess, meanexcess_emp, genpareto_fit, &
+        genpareto_fit_results, pot_fit, pot_results, pot_threshold_diagnostics, pot_threshold_result
+    use statsmodels_kou_jump_diffusion, only : kou_jump_model, kou_jump_fit, kou_jump_results
+    use statsmodels_stochastic_volatility, only : cir_model, cir_fit, cir_fit_results, heston_model, cir_subordinated_brownian, &
+        nc_chisquare_pdf, nc_chisquare_logpdf, nc_chisquare_cdf, nc_chisquare_sf, &
+        nc_chisquare_logcdf, nc_chisquare_logsf, nc_chisquare_random
+    use statsmodels_levy_processes, only : levy_model, levy_fit, levy_fit_results, levy_vg, levy_ig, levy_nig, &
+        inverse_gaussian_random, inverse_gaussian_logpdf, inverse_gaussian_cdf, schout2contank
+    use statsmodels_jump_diffusion, only : compound_poisson_simulate, compound_poisson_cumulants, compound_poisson_cf, &
+        compound_jump_callback, compound_jump_cf_callback, poisson_random, merton_jump_model, merton_jump_fit, merton_jump_results
+    use statsmodels_diffusion, only : diffusion_model, diffusion_fit_results, diffusion_fit, &
+        diffusion_arithmetic, diffusion_geometric, diffusion_ou, diffusion_schwartz, &
+        brownian_bridge_moments, brownian_bridge_simulate, euler_maruyama, diffusion_coefficient
+    use statsmodels_infotheo, only : shannonentropy, shannoninfo, renyientropy, tsallisentropy, &
+        condentropy, mutualinfo, corrent, covent, crossentropy, kl_divergence, information_divergence, &
+        gencrossentropy, logbasechange, natstobits, bitstonats, discretize, empirical_joint, empirical_joint_results
+    use statsmodels_short_panel_gls, only : short_panel_gls_fit, short_panel_gls2_fit, short_panel_gls_results
+    use statsmodels_panel_ar1, only : panel_ar1_fit, panel_ar1_results
+    use statsmodels_panel_regression, only : panel_fit, panel_regression_fit, panel_regression_results, repanel_cov
+    use statsmodels_multivariate_probability, only : mv_rectangle_probability, mv_probability_result, &
+        mvstdnormcdf, mvstdtprob, mvnormcdf, multivariate_t_rvs, mv_prob_success, mv_prob_budget, mv_prob_invalid
+    use statsmodels_skew_distributions, only : skewnorm_pdf, skewnorm_logpdf, skewnorm_cdf, skewnorm_sf, &
+        skewnorm_logcdf, skewnorm_logsf, skewnorm_ppf, skewnorm_isf, skewnorm_stats, skewnorm_rvs, &
+        acskewt_pdf, acskewt_logpdf, acskewt_cdf, acskewt_sf, acskewt_logcdf, acskewt_logsf, &
+        acskewt_ppf, acskewt_isf, acskewt_stats, acskewt_rvs, skew_distribution_stats
+    use statsmodels_transformed_distribution, only : transformed_distribution, transformed_scalar_callback, &
+        transformed_logtails_callback
+    use statsmodels_binned_distribution, only : binned_distribution_fit, fitbinned, fitbinnedgmm, &
+        binned_distribution_results, binned_probabilities
+    use statsmodels_maximum_spacing, only : mps_fit, fit_mps, logmps, mps_criterion, mps_results, &
+        mps_logtails_callback, mps_logtails_jacobian_callback
+    use statsmodels_density_orthopoly, only : density_orthopoly_fit, density_orthopoly_select, &
+        density_orthopoly_results, density_orthopoly_selection, orthopoly_vander
+    use statsmodels_kernel_ridge, only : kernel_ridge_fit, kernel_ridge_select, kernel_ridge_results, &
+        kernel_ridge_selection, kernel_ridge_callback
+    use statsmodels_oneway_ls, only : oneway_ls_fit, oneway_ls, oneway_ls_results, oneway_ls_pair_result
+    use statsmodels_theil_gls, only : theil_gls_fit, theil_gls_select_pen_weight, theil_gls_results
+    use statsmodels_poisson_diagnostics, only: test_poisson_dispersion, test_poisson_zeros, &
+        test_poisson_zeroinflation_broek, test_poisson_zeroinflation_jh, &
+        poisson_dispersion_results, poisson_zero_test_result, poisson_inflation_test_result
+    use statsmodels_poisson_diagnostics, only: test_chisquare_prob, test_poisson_dispersion_generic, &
+        count_probability_test_result, poisson_variance_test_result
     use statsmodels_armax_gls, only : armax_gls_fit, armax_gls_results
     use statsmodels_feasible_gls, only : feasible_gls_fit, gls_het_fit, feasible_gls_results
     use statsmodels_gee_ar1, only : gee_ar1_fit, gee_ar1_pearson_correlation
@@ -8,6 +131,9 @@ module statsmodels
         extreme_value_fit_results, ev_asym_logistic, ev_husler_reiss, &
         ev_asym_mixed, ev_fit_mle
     use statsmodels_glm_influence, only : glm_influence, glm_influence_results
+    use statsmodels_kernel_survival, only : kernel_survfunc_right, kernel_survival_from_scores, &
+        kernel_survival_results, kernel_cumincidence_right, kernel_cumincidence_from_scores, &
+        kernel_cumincidence_results
     use statsmodels_mle_influence, only : mle_influence, mle_influence_results
     use statsmodels_burg_ar, only : burg_ar_fit, burg_ar, burg_ar_results
     use statsmodels_ar_moment_estimators, only : durbin_levinson_ar_fit, yule_walker_ar_fit, &
@@ -19,6 +145,10 @@ module statsmodels
     use statsmodels_zero_inflated_generalized_poisson, only : &
         zero_inflated_generalized_poisson_fit, zigp_results, zigp_loglike_score, &
         zigp_information, zigp_probabilities
+    use statsmodels_tweedie_power, only: estimate_tweedie_power, tweedie_power_result, &
+        glm_tweedie_fit_power, tweedie_power_fit_result
+    use statsmodels_glm_power_enet, only: glm_power_fit_regularized, glm_power_regularized_results
+    use statsmodels_sqrt_lasso, only: sqrt_lasso_fit, sqrt_lasso_results
     use statsmodels_elastic_net, only : elastic_net_fit, elastic_net_results
     use statsmodels_nonlinear_ls, only : nonlinear_ls_fit, nonlinear_ls_results, &
         nonlinear_ls_predictor, nonlinear_ls_jacobian
@@ -28,12 +158,16 @@ module statsmodels
     use statsmodels_generalized_poisson, only : generalized_poisson_fit, generalized_poisson_results, &
         generalized_poisson_loglike_score, generalized_poisson_information, generalized_poisson_probabilities
     use statsmodels_treatment_effects, only : teffects_fit, treatment_effects_fit, treatment_effects_results
+    use statsmodels_truncated_negbin, only : negative_binomial_p_fit, negative_binomial_p_results, &
+        negative_binomial_p_loglike_score, negative_binomial_p_information, &
+        negative_binomial_p_probabilities, negative_binomial_p_score_obs
     use statsmodels_truncated_negbin, only : truncated_negbin_fit, truncated_negbin_results, &
         truncated_negbin_loglike_score, truncated_negbin_information, truncated_negbin_probabilities
     use statsmodels_truncated_poisson, only : truncated_poisson_fit, truncated_poisson_results, &
         truncated_poisson_loglike_score, truncated_poisson_information, truncated_poisson_probabilities
     use statsmodels_mnlogit, only : mnlogit_fit, multinomial_logit_fit, mnlogit_results, &
-        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities
+        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities, mnlogit_fit_regularized, &
+        mnlogit_marginal_effects, mnlogit_marginal_effects_results
     use statsmodels_tmodel, only : student_t_regression_fit, student_t_regression_results, &
         student_t_regression_loglike_score, student_t_regression_information
     use statsmodels_betareg, only : beta_regression_fit, beta_regression_results, &
@@ -125,15 +259,20 @@ module statsmodels
         cov2corr, corr2cov, se_cov
     use statsmodels_qif, only : qif_fit, qif_objective, qif_results, qif_objective_results
     use statsmodels_categorical_gee, only : ordinal_gee_fit, ordinal_gee, &
-        nominal_gee_fit, nominal_gee, categorical_gee_results
+        nominal_gee_fit, nominal_gee, categorical_gee_results, &
+        ordinal_gee_global_odds_fit, nominal_gee_global_odds_fit
     use statsmodels_glsar, only : glsar_fit, glsar, glsar_fit_given_rho, glsar_results, &
         glsar_yule_walker, glsar_whiten_vector, glsar_whiten_matrix
     use statsmodels_rolling, only : rolling_results, rolling_ols_fit, rolling_wls_fit, &
         rolling_ols, rolling_wls
     use statsmodels_recursive_ls, only : recursive_ls_fit, recursive_ls, &
         recursive_ls_results, recursive_ls_bounds_results
+    use statsmodels_iv_gmm, only : dist_quantiles_gmm_fit, dist_quantiles_gmm_results, &
+        dist_cdf_callback, dist_cdf_jacobian_callback
+    use statsmodels_iv_gmm, only : gmm_fit, gmm_cue_fit, gmm_cue_criterion, gmm_results, &
+        gmm_moment_callback, gmm_jacobian_callback
     use statsmodels_iv_gmm, only : iv2sls_fit, linear_ivgmm_fit, ivgmm_fit, &
-        iv_gmm_results, iv_prediction_callback
+        iv_gmm_results, iv_prediction_callback, linear_ivgmm_cue_fit, ivgmm_cue_fit, ivgmm_cue_criterion
     use statsmodels_denton, only : dentonm, denton_results, denton_results_matrix
     use statsmodels_anovarm, only : anova_rm, anova_rm_results
     use statsmodels_anova_lm, only : anova_lm, anova_lm_results, &
@@ -164,6 +303,8 @@ module statsmodels
         covariance_reduction_prepare, covariance_reduction_fit, core_fit
     use statsmodels_regularized_covariance, only : regularized_inv_covariance_fit, &
         regularized_inv_covariance, regularized_inverse_covariance_results
+    use statsmodels_kernel_covariance, only : kernel_covariance, &
+        kernel_covariance_model, kernel_covariance_result
     use statsmodels_correlation_tools, only : corr_clipped, corr_nearest, &
         cov_nearest, corr_thresholded, cov_ridge_regularize, correlation_dense, &
         correlation_repair_results, thresholded_correlation_results, &
@@ -222,11 +363,20 @@ module statsmodels
     use statsmodels_sarimax_state, only : sarimax_smooth, sarimax_smoothing_results, &
         sarimax_diagnostics, sarimax_diagnostic_results
     use statsmodels_duration, only : survfunc_right, survfunc_results, survdiff, survdiff_results, &
-        phreg_fit, phreg_results, cumincidence_right, cumincidence_results
-    use statsmodels_gee, only : gee_fit, gee_results, gee_fit_regularized, &
-        gee_scad_fit, gee_regularized_results
-    use statsmodels_conditional, only : conditional_logit_fit, conditional_poisson_fit, conditional_results
-    use statsmodels_conditional_mnlogit, only : conditional_mnlogit_fit, conditional_mnlogit_results
+        surv_quantile_ci_results, surv_band_results, &
+        phreg_fit, phreg_results, cumincidence_right, cumincidence_results, &
+        phreg_fit_regularized, phreg_regularized_results, phreg_diagnostics, phreg_diagnostic_results
+    use statsmodels_gee_score, only : gee_compare_score_test, gee_score_test, gee_score_test_result
+    use statsmodels_gee_constrained, only: gee_fit_constrained, gee_constrained_results
+    use statsmodels_gee, only : gee_fit, gee_weighted_fit, gee_results, gee_fit_regularized, &
+        gee_scad_fit, gee_regularized_results, gee_nested_fit, gee_nested_results, &
+        gee_unstructured_fit, gee_unstructured_results, gee_stationary_fit, gee_stationary_results, &
+        gee_qic, gee_qic_results
+    use statsmodels_conditional, only : conditional_logit_fit, conditional_poisson_fit, conditional_results, &
+        conditional_logit_fit_regularized, conditional_poisson_fit_regularized
+    use statsmodels_conditional_enet, only : conditional_enet_result
+    use statsmodels_conditional_mnlogit, only : conditional_mnlogit_fit, conditional_mnlogit_results, &
+        conditional_mnlogit_fit_regularized
     use statsmodels_mixedlm, only : mixedlm_fit, mixedlm_results, mixedlm_random_slope_fit
     use statsmodels_manova, only : manova_fit, manova_mv_test, manova_results
     use statsmodels_factor, only : factor_fit, factor_fit_corr, factor_results
@@ -265,22 +415,33 @@ module statsmodels
         het_breuschpagan, het_white, acorr_breusch_godfrey, jarque_bera
     use statsmodels_specification, only : specification_test_results, linear_harvey_collier, &
         linear_rainbow, spec_white, spec_white_fit
+    use statsmodels_binary_margins, only: binary_marginal_effects, binary_marginal_effects_results, &
+        count_mean_marginal_effects, count_mean_marginal_effects_results => binary_marginal_effects_results
     use statsmodels_glm, only : glm_binomial, glm_poisson, glm_results
+    use statsmodels_glm_score, only: glm_score_test, glm_score_test_constrained, &
+        glm_score_test_from_null, glm_score_test_result
+    use statsmodels_glm_constrained, only: glm_fit_constrained, glm_constrained_results
     use statsmodels_robust, only : rlm_fit, rlm_results
     use statsmodels_robust_scale, only : robust_mad, robust_iqr, qn_scale, &
         huber_proposal2, huber_scale_fit, robust_scale_results
-    use statsmodels_discrete, only : probit_fit, negative_binomial_fit, discrete_results
+    use statsmodels_discrete, only : probit_fit, negative_binomial_fit, discrete_results, &
+        probit_fit_regularized, probit_loglike_score_info
     use statsmodels_count_margins, only: count_marginal_effects, count_wild_bootstrap_results, &
         count_wild_cluster_bootstrap
     use statsmodels_count_restricted, only: count_joint_wald_results, count_joint_wild_results, &
         count_joint_region_results, count_restricted_wild_results, count_bootstrap_confidence_set, &
         count_parametric_lr_results, count_mc_sequential_bounds, count_mc_alpha_spend
-    use statsmodels_hurdle, only: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results
+    use statsmodels_hurdle, only: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results, &
+        hurdle_negative_binomial_p_fit
     use statsmodels_zero_inflated, only: zero_inflated_poisson_fit, &
-        zero_inflated_negative_binomial_fit, zero_inflated_results, zero_inflated_diagnostics
+        zero_inflated_negative_binomial_fit, zero_inflated_results, zero_inflated_diagnostics, &
+        zero_inflated_negative_binomial_p_fit, zero_inflated_negative_binomial_p_loglike_score, &
+        zero_inflated_poisson_loglike_score
     use statsmodels_count_compare, only: compare_count_models, count_model_comparison_results
-    use statsmodels_ordered, only : ordered_logit_fit, ordered_probit_fit, ordered_fit, ordered_results
+    use statsmodels_ordered, only : ordered_logit_fit, ordered_probit_fit, ordered_fit, ordered_results, &
+        ordered_marginal_effects, ordered_marginal_effects_results
     use statsmodels_quantile, only : quantreg_fit, quantreg_results
+    use statsmodels_quantile_regularized, only: quantreg_fit_regularized, quantreg_regularized_results
     use statsmodels_var, only : var_fit, var_select_order, var_results, &
         var_order_results, granger_causality_results
     use statsmodels_svar, only : svar_fit, svar_fit_from_var, svar_results
@@ -317,6 +478,7 @@ module statsmodels
         test_scale_oneway, equivalence_scale_oneway
     use statsmodels_rates, only : poisson_rate_interval_result, poisson_rate_test_result, &
         confint_poisson, test_poisson, confint_poisson_2indep, &
+        confint_quantile_poisson, tolerance_int_poisson, &
         test_poisson_2indep, etest_poisson_2indep, tost_poisson_2indep
     use statsmodels_diagnostic_gen, only : binned_chisquare_results, ordinal_choice_results, &
         ordinal_choice_matrix_results, ordinal_comparison_results, ordinal_comparison_matrix_results, &
@@ -324,12 +486,21 @@ module statsmodels
         cov_multinomial, var_multinomial
     use statsmodels_proportion, only : proportion_interval_result, proportion_test_result, &
         multinomial_interval_result, multinomial_proportions_confint, &
+        proportion_chisquare_result, proportion_pairwise_result, proportions_chisquare, &
+        proportions_chisquare_allpairs, proportions_chisquare_pairscontrol, &
         proportion_confint, proportion_ztest, proportions_ztest, &
         proportions_ztost, proportion_ztost, binom_test, binom_tost, &
+        binomial_rejection_result, binomial_power_result, &
+        binom_test_reject_interval, binom_tost_reject_interval, power_binom_tost, power_ztost_prop, &
         proportion_effectsize, test_proportions_2indep, &
         confint_proportions_2indep, tost_proportions_2indep
     use statsmodels_emplike, only : empirical_likelihood_result, el_moment_test, &
-        el_mean_test, el_variance_test, el_correlation_test, el_regression_test
+        el_mean_test, el_variance_test, el_correlation_test, el_regression_test, &
+        el_skew_test, el_kurt_test, el_joint_skew_kurt_test, &
+        empirical_likelihood_ci_result, el_mean_ci, el_variance_ci, el_skew_ci, el_kurt_ci, el_correlation_ci, &
+        empirical_likelihood_anova_result, el_anova, &
+        empirical_likelihood_aft_result, empirical_likelihood_aft_test_result, el_aft_fit, el_aft_test, el_aft_ci, &
+        empirical_likelihood_origin_result, el_origin_fit, el_origin_test, el_origin_ci
     use statsmodels_power, only : ttest_power, ttest_ind_power, normal_power, normal_ind_power, &
         ftest_power, ftest_anova_power, gof_chisquare_power, tt_solve_power, &
         tt_ind_solve_power, zt_ind_solve_power, ftest_anova_solve_power, &
@@ -360,6 +531,79 @@ module statsmodels
     use statsmodels_conditional_kde, only: kde_conditional_fit, kde_conditional_results
     implicit none
     private
+    public :: fractional_filter, fractional_difference, fractional_integrate, &
+        arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
+        arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
+        arfima_filter_results, arfima_forecast_results, fractional_periodogram_results, long_memory_results, &
+        arfima_success, arfima_invalid, arfima_numerical, arfima_budget
+    public :: friedman_test, iman_davenport, kendall_w, quade_test, skillings_mack
+    public :: blocked_rank_results, blocked_rank_posthoc, blocked_posthoc_results
+    public :: blocked_rank_success, blocked_rank_invalid, blocked_rank_degenerate, blocked_rank_budget, blocked_rank_numerical
+    public :: kruskal_wallis, kruskal_wallis_results, rank_multiple_comparisons, rank_multicomp_results
+    public :: dunn_test, conover_test, nemenyi_test
+    public :: rank_multi_success, rank_multi_invalid, rank_multi_degenerate, rank_multi_budget
+    public :: additive_model_fit, gam_backfit_fit, additive_backfit_results, additive_backfit_prediction
+    public :: backfit_success, backfit_invalid, backfit_numerical, backfit_budget
+    public :: smoothing_spline_fit, smoothing_spline_results, smoothing_spline_prediction
+    public :: spline_success, spline_invalid, spline_numerical, spline_budget
+    public :: poly_smoother_fit, kernel_smoother_fit, local_polynomial_predict, local_polynomial_cv
+    public :: poly_smoother_results, kernel_smoother_results, smoother_prediction, smoother_kernel_callback
+    public :: smoother_success, smoother_invalid, smoother_rank_deficient, smoother_no_support, smoother_numerical
+    public :: mixed_logit_draws, mixed_logit_evaluate, mixed_logit_predict, mixed_logit_fit, mixed_logit_nparams
+    public :: mixed_logit_evaluation, mixed_logit_prediction, mixed_logit_results
+    public :: mixed_logit_success, mixed_logit_budget, mixed_logit_invalid, mixed_logit_numerical
+    public :: latent_class_logit_fit, latent_class_logit_evaluate, latent_class_logit_predict, latent_class_logit_select
+    public :: latent_logit_results, latent_logit_prediction, latent_logit_evaluation, latent_logit_selection
+    public :: latent_logit_success, latent_logit_budget, latent_logit_invalid, latent_logit_numerical
+    public :: nested_logit_fit, nested_logit_evaluate, nested_logit_predict
+    public :: nested_logit_results, nested_logit_prediction
+    public :: nested_logit_success, nested_logit_budget, nested_logit_invalid, nested_logit_numerical
+    public :: homogeneous_subsets, stepdown, range_stepdown, subset_comparison_results
+    public :: set_partition, set_remove_subs, subset_partition_results, compact_group_labels, compact_group_results
+    public :: subset_success, subset_invalid, subset_budget
+    public :: runs_distribution, total_runs_prob, runs_prob, success_runs_prob
+    public :: longest_run_results, longest_run_probability, longest_run_cdf, longest_run_sf
+    public :: exact_runs_test_results, runstest_exact, exact_runs_success, exact_runs_invalid, exact_runs_budget
+    public :: multicontrast_pvalues, simultaneous_contrasts, multicontrast_results
+    public :: max_t_success, max_t_budget, max_t_invalid
+    public :: contrast_allpairs, contrast_all_one, contrast_diff_mean, contrast_labels
+    public :: dummy_1d, dummy_product, dummy_nested, dummy_limits, groupmean_d
+    public :: contrast_product, factorial_contrasts, dummy_transform, dummy_transform_fit, two_way_fit, two_way_results
+    public :: empiricalcdf, plotting_positions, plotting_positions_w1d, meppf
+    public :: quantiles, scoreatpercentile, percentileofscore, edf_normal_inverse_transformed
+    public :: histdist, histdist_from_counts, histogram_distribution, optimize_binning
+    public :: arma_fft_spectrum, arma_frequency_response, arma_fft_acovf, arma_fft_filter, arma_fft_simulate
+    public :: arma_spectrum_results, arma_fft_covariance_results, arma_fft_filter_results
+    public :: arma_fft_success, arma_fft_invalid, arma_fft_nonstationary, arma_fft_numerical, arma_fft_budget
+    public :: varma_recursion_results, varma_filter, var_filter, varma_legacy_filter, var_legacy_filter
+    public :: varma_simulate, varma_forecast, varma_irf, varma_forecast_cov, matrix_lag_product, matrix_lag_left_divide
+    public :: varma_success, varma_invalid, varma_overflow
+    public :: movmean, movmoment, movvar, movorder
+    public :: gaussian_mixture_fit, gaussian_mixture_select, gaussian_mixture_results, gaussian_mixture_selection, &
+        gmmix_success, gmmix_budget, gmmix_invalid, gmmix_singular
+    public :: mvnormal_fit, mvt_fit, mv_elliptical_fit, mv_elliptical_fit_results, &
+        mv_fit_success, mv_fit_budget, mv_fit_invalid, mv_fit_singular
+    public :: mv_elliptical_distribution, mvnormal, mvt
+    public :: test_regcoef, test_regcoef_c, test_regcoef_d, regcoef_results
+    public :: regcoef_success, regcoef_invalid, regcoef_degenerate, regcoef_budget
+    public :: test_fform, fform_statistic, fform_results, fform_estimator_callback, fform_predict_callback, &
+        fform_success, fform_invalid, fform_degenerate, fform_fit_failed, fform_budget
+    public :: semilinear_fit, partially_linear_fit, single_index_fit, single_index_cv, &
+        semilinear_results, single_index_results, semiparametric_prediction
+    public :: continuous_gof, continuous_gof_uniform, continuous_gof_results, gof_bootstrap, &
+        gof_cdf_callback, gof_logtails_callback, gof_bootstrap_callback, gof_ks_one_sf, gof_asymptotic_sf, &
+        gof_dplus, gof_dminus, gof_d, gof_kuiper, gof_cvm, gof_watson, gof_circular, gof_ad, gof_nstats, &
+        gof_stat_names, gof_cont_success, gof_cont_invalid, gof_cont_bootstrap_failed, asquare
+    public :: parametric_mixture_distribution, clipped_continuous_distribution
+    public :: mixture_pmf_callback, mixture_component_builder, mixture_success, mixture_invalid, mixture_cutoff, mixture_budget
+    public :: probability_grid_axis, probability_grid_results, prob_mv_grid, prob_quantize_cdf, prob_bv_rectangle
+    public :: quantize_cdf_callback, quantize_bivariate_cdf_callback, quantize_rectangle_callback
+    public :: quantize_success, quantize_invalid, quantize_invalid_probability, quantize_budget
+    public :: test_chisquare_prob, test_poisson_dispersion_generic
+    public :: count_probability_test_result, poisson_variance_test_result
+    public :: test_poisson_dispersion, test_poisson_zeros
+    public :: test_poisson_zeroinflation_broek, test_poisson_zeroinflation_jh
+    public :: poisson_dispersion_results, poisson_zero_test_result, poisson_inflation_test_result
     public :: armax_gls_fit, armax_gls_results
     public :: feasible_gls_fit, gls_het_fit, feasible_gls_results
     public :: gee_ar1_fit, gee_ar1_pearson_correlation
@@ -369,18 +613,24 @@ module statsmodels
     public :: mle_influence, mle_influence_results
     public :: glm_negative_binomial_log, glm_negative_binomial_results, glm_nb_loglike
     public :: glm_gamma_log, glm_inverse_gaussian_log, glm_tweedie_log, glm_power_results
+    public :: estimate_tweedie_power, tweedie_power_result, glm_tweedie_fit_power, tweedie_power_fit_result
+    public :: glm_power_fit_regularized, glm_power_regularized_results
+    public :: sqrt_lasso_fit, sqrt_lasso_results
     public :: elastic_net_fit, elastic_net_results
     public :: nonlinear_ls_fit, nonlinear_ls_results, nonlinear_ls_predictor, nonlinear_ls_jacobian
     public :: truncated_generalized_poisson_fit, truncated_generalized_poisson_results, &
         truncated_generalized_poisson_loglike_score, truncated_generalized_poisson_information, &
         truncated_generalized_poisson_probabilities
     public :: teffects_fit, treatment_effects_fit, treatment_effects_results
+    public :: negative_binomial_p_fit, negative_binomial_p_results, negative_binomial_p_loglike_score, &
+        negative_binomial_p_information, negative_binomial_p_probabilities, negative_binomial_p_score_obs
     public :: truncated_negbin_fit, truncated_negbin_results, truncated_negbin_loglike_score, &
         truncated_negbin_information, truncated_negbin_probabilities
     public :: truncated_poisson_fit, truncated_poisson_results, &
         truncated_poisson_loglike_score, truncated_poisson_information, truncated_poisson_probabilities
     public :: mnlogit_fit, multinomial_logit_fit, mnlogit_results, &
-        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities
+        mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities, mnlogit_fit_regularized, &
+        mnlogit_marginal_effects, mnlogit_marginal_effects_results
     public :: student_t_regression_fit, student_t_regression_results, &
         student_t_regression_loglike_score, student_t_regression_information
     public :: beta_regression_fit, beta_regression_results, &
@@ -433,16 +683,68 @@ module statsmodels
     public :: mc2mnc, mnc2mc, mnc2cum, cum2mc, mc2cum
     public :: mvsk2mc, mvsk2mnc, mc2mvsk, mnc2mvsk
     public :: cov2corr, corr2cov, se_cov
+    public :: gee_nested_fit, gee_nested_results
+    public :: gee_unstructured_fit, gee_unstructured_results
+    public :: gee_stationary_fit, gee_stationary_results
+    public :: gee_qic, gee_qic_results
+    public :: gee_compare_score_test, gee_score_test, gee_score_test_result
+    public :: gee_fit_constrained, gee_constrained_results
     public :: gee_fit_regularized, gee_scad_fit, gee_regularized_results
     public :: qif_fit, qif_objective, qif_results, qif_objective_results
     public :: ordinal_gee_fit, ordinal_gee, nominal_gee_fit, nominal_gee, categorical_gee_results
+    public :: ordinal_gee_global_odds_fit, nominal_gee_global_odds_fit
     public :: glsar_fit, glsar, glsar_fit_given_rho, glsar_results
     public :: glsar_yule_walker, glsar_whiten_vector, glsar_whiten_matrix
     public :: rolling_results, rolling_ols_fit, rolling_wls_fit, rolling_ols, rolling_wls
     public :: recursive_ls_results, recursive_ls_bounds_results, recursive_ls_fit, recursive_ls
     public :: tukey_hsd_results, pairwise_tukeyhsd, tukeyhsd, games_howell
     public :: studentized_range_cdf, studentized_range_sf, studentized_range_ppf
+    public :: gaussian_kde_fit, gaussian_kde_results, kde_information_results, binned_information_results
+    public :: mutualinfo_kde, mutualinfo_kde_fit, mutualinfo_kde_2sample, mutualinfo_kde_2sample_fit
+    public :: mutualinfo_binned, mutualinfo_binned_fit
+    public :: order_statistic_distribution, order_statistic_scalar_callback, order_statistic_logtails_callback, &
+        order_statistic_logtails, order_statistic_logdensity
+    public :: genpareto_pdf, genpareto_logpdf, genpareto_cdf, genpareto_sf, &
+        genpareto_logcdf, genpareto_logsf, genpareto_ppf, genpareto_isf, genpareto_moment, genpareto_entropy, &
+        genpareto_rvs, genpareto2_pdf, genpareto2_logpdf, genpareto2_cdf, genpareto2_sf, genpareto2_ppf, &
+        genpareto2_isf, paramstopot, paramsfrompot, meanexcess, meanexcess_emp, genpareto_fit, &
+        genpareto_fit_results, pot_fit, pot_results, pot_threshold_diagnostics, pot_threshold_result
+    public :: kou_jump_model, kou_jump_fit, kou_jump_results
+    public :: cir_model, cir_fit, cir_fit_results, heston_model, cir_subordinated_brownian, &
+        nc_chisquare_pdf, nc_chisquare_logpdf, nc_chisquare_cdf, nc_chisquare_sf, &
+        nc_chisquare_logcdf, nc_chisquare_logsf, nc_chisquare_random
+    public :: levy_model, levy_fit, levy_fit_results, levy_vg, levy_ig, levy_nig, &
+        inverse_gaussian_random, inverse_gaussian_logpdf, inverse_gaussian_cdf, schout2contank
+    public :: compound_poisson_simulate, compound_poisson_cumulants, compound_poisson_cf, &
+        compound_jump_callback, compound_jump_cf_callback, poisson_random, merton_jump_model, merton_jump_fit, merton_jump_results
+    public :: diffusion_model, diffusion_fit_results, diffusion_fit, diffusion_arithmetic, diffusion_geometric, &
+        diffusion_ou, diffusion_schwartz, brownian_bridge_moments, brownian_bridge_simulate, &
+        euler_maruyama, diffusion_coefficient
+    public :: shannonentropy, shannoninfo, renyientropy, tsallisentropy, condentropy, mutualinfo, corrent, covent
+    public :: crossentropy, kl_divergence, information_divergence, gencrossentropy
+    public :: logbasechange, natstobits, bitstonats, discretize, empirical_joint, empirical_joint_results
+    public :: short_panel_gls_fit, short_panel_gls2_fit, short_panel_gls_results
+    public :: panel_ar1_fit, panel_ar1_results
+    public :: panel_fit, panel_regression_fit, panel_regression_results, repanel_cov
+    public :: mv_rectangle_probability, mv_probability_result, mvstdnormcdf, mvstdtprob, mvnormcdf, &
+        multivariate_t_rvs, mv_prob_success, mv_prob_budget, mv_prob_invalid
+    public :: skewnorm_pdf, skewnorm_logpdf, skewnorm_cdf, skewnorm_sf, &
+        skewnorm_logcdf, skewnorm_logsf, skewnorm_ppf, skewnorm_isf, skewnorm_stats, skewnorm_rvs, &
+        acskewt_pdf, acskewt_logpdf, acskewt_cdf, acskewt_sf, acskewt_logcdf, acskewt_logsf, &
+        acskewt_ppf, acskewt_isf, acskewt_stats, acskewt_rvs, skew_distribution_stats
+    public :: transformed_distribution, transformed_scalar_callback, transformed_logtails_callback
+    public :: binned_distribution_fit, fitbinned, fitbinnedgmm, binned_distribution_results, binned_probabilities
+    public :: mps_fit, fit_mps, logmps, mps_criterion, mps_results
+    public :: mps_logtails_callback, mps_logtails_jacobian_callback
+    public :: density_orthopoly_fit, density_orthopoly_select, density_orthopoly_results, &
+        density_orthopoly_selection, orthopoly_vander
+    public :: kernel_ridge_fit, kernel_ridge_select, kernel_ridge_results, kernel_ridge_selection, kernel_ridge_callback
+    public :: oneway_ls_fit, oneway_ls, oneway_ls_results, oneway_ls_pair_result
+    public :: theil_gls_fit, theil_gls_select_pen_weight, theil_gls_results
+    public :: dist_quantiles_gmm_fit, dist_quantiles_gmm_results, dist_cdf_callback, dist_cdf_jacobian_callback
+    public :: gmm_fit, gmm_cue_fit, gmm_cue_criterion, gmm_results, gmm_moment_callback, gmm_jacobian_callback
     public :: iv2sls_fit, linear_ivgmm_fit, ivgmm_fit, iv_gmm_results, iv_prediction_callback
+    public :: linear_ivgmm_cue_fit, ivgmm_cue_fit, ivgmm_cue_criterion
     public :: burg_ar_fit, burg_ar, burg_ar_results
     public :: durbin_levinson_ar_fit, yule_walker_ar_fit, ar_moment_results
     public :: acf, acovf, pacf_yw, pacf_burg, pacf_burg_result, pacf_burg_results, &
@@ -487,6 +789,7 @@ module statsmodels
     public :: sliced_average_variance_fit
     public :: regularized_inv_covariance_fit, regularized_inv_covariance
     public :: regularized_inverse_covariance_results
+    public :: kernel_covariance, kernel_covariance_model, kernel_covariance_result
     public :: corr_nearest_factor, cov_nearest_factor_homog
     public :: factored_psd_matrix, factor_correlation_results
     public :: corr_clipped, corr_nearest, cov_nearest, corr_thresholded, &
@@ -553,13 +856,23 @@ module statsmodels
     public :: test_scale_oneway, equivalence_scale_oneway
     public :: poisson_rate_interval_result, poisson_rate_test_result
     public :: confint_poisson, test_poisson, confint_poisson_2indep
+    public :: confint_quantile_poisson, tolerance_int_poisson
     public :: test_poisson_2indep, etest_poisson_2indep, tost_poisson_2indep
+    public :: proportion_chisquare_result, proportion_pairwise_result, proportions_chisquare
+    public :: proportions_chisquare_allpairs, proportions_chisquare_pairscontrol
     public :: proportion_interval_result, proportion_test_result
     public :: multinomial_interval_result, multinomial_proportions_confint
     public :: proportion_confint, proportion_ztest, proportions_ztest
     public :: proportions_ztost, proportion_ztost, binom_test, binom_tost
+    public :: binomial_rejection_result, binomial_power_result
+    public :: binom_test_reject_interval, binom_tost_reject_interval, power_binom_tost, power_ztost_prop
     public :: proportion_effectsize, test_proportions_2indep
     public :: confint_proportions_2indep, tost_proportions_2indep
+    public :: empirical_likelihood_ci_result, el_mean_ci, el_variance_ci, el_skew_ci, el_kurt_ci, el_correlation_ci
+    public :: empirical_likelihood_anova_result, el_anova
+    public :: empirical_likelihood_aft_result, empirical_likelihood_aft_test_result, el_aft_fit, el_aft_test, el_aft_ci
+    public :: empirical_likelihood_origin_result, el_origin_fit, el_origin_test, el_origin_ci
+    public :: el_skew_test, el_kurt_test, el_joint_skew_kurt_test
     public :: empirical_likelihood_result, el_moment_test, el_mean_test, &
         el_variance_test, el_correlation_test, el_regression_test
     public :: ttest_power, ttest_ind_power, normal_power, normal_ind_power
@@ -586,7 +899,11 @@ module statsmodels
     public :: vecm_restriction_diagnostics, vecm_restriction_condition_results
     public :: vecm_status_ok, vecm_status_invalid, vecm_status_not_spd
     public :: vecm_status_ill_conditioned, vecm_status_optimizer_failed
+    public :: binary_marginal_effects, binary_marginal_effects_results
+    public :: count_mean_marginal_effects, count_mean_marginal_effects_results
     public :: glm_binomial, glm_poisson, glm_results
+    public :: glm_fit_constrained, glm_constrained_results
+    public :: glm_score_test, glm_score_test_constrained, glm_score_test_from_null, glm_score_test_result
     public :: rlm_fit, rlm_results
     public :: robust_mad, robust_iqr, qn_scale, huber_proposal2, &
         huber_scale_fit, robust_scale_results
@@ -594,25 +911,38 @@ module statsmodels
         zigp_loglike_score, zigp_information, zigp_probabilities
     public :: generalized_poisson_fit, generalized_poisson_results, &
         generalized_poisson_loglike_score, generalized_poisson_information, generalized_poisson_probabilities
-    public :: probit_fit, negative_binomial_fit, discrete_results
+    public :: probit_fit, negative_binomial_fit, discrete_results, &
+        probit_fit_regularized, probit_loglike_score_info
     public :: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results, count_marginal_effects
+    public :: hurdle_negative_binomial_p_fit
     public :: count_joint_wald_results, count_joint_wild_results, count_joint_region_results
     public :: count_wild_bootstrap_results, count_wild_cluster_bootstrap, count_restricted_wild_results, &
         count_bootstrap_confidence_set, count_parametric_lr_results, count_mc_sequential_bounds, count_mc_alpha_spend
     public :: zero_inflated_poisson_fit, zero_inflated_negative_binomial_fit, &
         zero_inflated_results, zero_inflated_diagnostics
+    public :: zero_inflated_negative_binomial_p_fit, zero_inflated_negative_binomial_p_loglike_score, &
+        zero_inflated_poisson_loglike_score
     public :: compare_count_models, count_model_comparison_results
-    public :: ordered_logit_fit, ordered_probit_fit, ordered_fit, ordered_results
+    public :: ordered_logit_fit, ordered_probit_fit, ordered_fit, ordered_results, &
+        ordered_marginal_effects, ordered_marginal_effects_results
     public :: quantreg_fit, quantreg_results
+    public :: quantreg_fit_regularized, quantreg_regularized_results
     public :: lowess, lowess_fit, lowess_results, kde_univariate_fit, kde_results
     public :: jonckheere_terpstra, jonckheere_terpstra_samples, &
         jonckheere_terpstra_results, ordered_sample
     public :: kernel_reg_fit, kernel_reg_results, kde_multivariate_fit, kde_multivariate_results
     public :: kde_conditional_fit, kde_conditional_results
+    public :: kernel_survfunc_right, kernel_survival_from_scores, kernel_survival_results
+    public :: kernel_cumincidence_right, kernel_cumincidence_from_scores, kernel_cumincidence_results
     public :: survfunc_right, survfunc_results, survdiff, survdiff_results, phreg_fit, phreg_results
-    public :: cumincidence_right, cumincidence_results, gee_fit, gee_results
+    public :: surv_quantile_ci_results, surv_band_results
+    public :: phreg_fit_regularized, phreg_regularized_results
+    public :: phreg_diagnostics, phreg_diagnostic_results
+    public :: cumincidence_right, cumincidence_results, gee_fit, gee_weighted_fit, gee_results
     public :: conditional_logit_fit, conditional_poisson_fit, conditional_results
     public :: conditional_mnlogit_fit, conditional_mnlogit_results
+    public :: conditional_logit_fit_regularized, conditional_poisson_fit_regularized, &
+        conditional_mnlogit_fit_regularized, conditional_enet_result
     public :: mixedlm_fit, mixedlm_results, mixedlm_random_slope_fit
     public :: manova_fit, manova_mv_test, manova_results
     public :: factor_fit, factor_fit_corr, factor_results

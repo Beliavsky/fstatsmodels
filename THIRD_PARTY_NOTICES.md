@@ -558,3 +558,279 @@ convention and results are tested against
 statsmodels 0.14.6 (BSD-3-Clause). No Python implementation was copied.
 The reference Python package license is retained in
 `licenses/statsmodels-BSD-3-Clause.txt`.
+
+
+## Version 0.229.0: Kernel-adjusted marginal survival
+
+`src/kernel_survival.f90` is independently written in Fortran following
+Zeng (2004), DOI 10.1214/009053604000000508, and the algorithm and numerical
+conventions of statsmodels 0.14.6 (`duration/survfunc.py` and
+`duration/_kernel_estimates.py`, BSD-3-Clause). The reference generator
+uses statsmodels and an independent NumPy risk-mask calculation. The
+upstream license remains in `licenses/statsmodels-BSD-3-Clause.txt`.
+
+
+## Version 0.230.0: Kernel-adjusted competing-risk cumulative incidence
+
+The cumulative incidence routines in `src/kernel_survival.f90` are
+independently implemented following the algorithm and API of statsmodels
+0.14.6 (`duration/survfunc.py` and `duration/_kernel_estimates.py`,
+BSD-3-Clause), the grouped Aalen–Johansen recursion and Zeng (2004).
+The reference generator uses statsmodels and an independent NumPy
+risk-mask calculation. The upstream license is retained in
+`licenses/statsmodels-BSD-3-Clause.txt`.
+
+
+## Version 0.231.0: Elastic-net regularized Cox regression
+
+`phreg_fit_regularized` in `src/duration.f90` is independently written
+Fortran implementing the mathematical objective and interface of
+statsmodels 0.14.6 `PHReg.fit_regularized` (`duration/hazard_regression.py`,
+`base/elastic_net.py`, BSD-3-Clause), using a proximal Newton algorithm
+with coordinate soft thresholding and full KKT checks. Statsmodels and
+SciPy are used for numerical reference generation, not at runtime. The
+upstream license remains in `licenses/statsmodels-BSD-3-Clause.txt`.
+
+
+## Version 0.232.0: Weighted and stratified survival tests
+
+The extended `survdiff` in `src/duration.f90` independently implements the
+weighted hypergeometric risk-set statistics and interface of statsmodels
+0.14.6 `duration/survfunc.py` (BSD-3-Clause), with a sorted sweep and
+generalized Fleming–Harrington weights. Python statsmodels, NumPy and SciPy
+are used solely for reference generation. The retained upstream license is
+`licenses/statsmodels-BSD-3-Clause.txt`.
+
+
+## Version 0.233.0: Cox residual diagnostics and cluster covariance
+
+`phreg_diagnostics` and clustered `phreg_fit` in `src/duration.f90`
+independently implement Cox martingale, Schoenfeld and score residuals and
+CR0 inference following statsmodels 0.14.6 `duration/hazard_regression.py`
+(BSD-3-Clause), with corrected risk-set and tie handling. Python
+statsmodels, NumPy and SciPy are used for reference generation. See the
+retained upstream license in `licenses/statsmodels-BSD-3-Clause.txt`.
+
+## Version 0.243.0: binomial rejection regions and equivalence power
+
+The four new proportion functions implement binomial-tail inversion and
+normal-based TOST power independently from the statistical formulas.
+They reuse the already bundled MIT-licensed SciFort incomplete-beta,
+normal and logarithmic routines listed above. Python statsmodels 0.14.6
+and SciPy were used to generate and compare numerical reference values.
+
+## Version 0.244.0: Multiple-sample proportion tests
+
+The new omnibus and pairwise tests use the standard Pearson chi-square
+formula and independent binomial score tests, with the existing Fortran
+multiple-testing implementation. The APIs correspond to statsmodels 0.14.6
+`statsmodels.stats.proportion`; its Python implementation is used for
+reference checks. The reference generator also uses exact rational
+arithmetic and SciPy distribution tails. No new third-party Fortran code
+is copied or required.
+
+## Version 0.245.0: Grouped kernel covariance
+
+`src/kernel_covariance.f90` independently implements the grouped
+kernel covariance formula and bandwidth rule described in
+`statsmodels.stats.correlation_tools` (statsmodels 0.14.6, BSD-3-Clause;
+see `licenses/statsmodels-BSD-3-Clause.txt`). The Fortran implementation
+factors pair sums into group summaries and uses log-space weights.
+Python statsmodels and independent pair enumeration are used for
+reference tests. See `docs/CONTINUATION_0.245.0.md`.
+
+## Version 0.246.0: Ordinary NB-P regression
+
+The new ordinary NB-P likelihood, score and information paths in
+`src/truncated_negbin.f90` independently implement the negative binomial
+likelihood corresponding to statsmodels 0.14.6 `NegativeBinomialP`. They
+reuse existing Fortran optimization and SciFort special-function routines.
+Python statsmodels, SciPy and mpmath are used for reference checks only.
+No new third-party Fortran source is copied or required.
+
+## Version 0.262.0 — nested GEE working correlation
+
+`gee_nested_fit` in `src/gee.f90` is independently written Fortran using the
+nested variance-component moment equations documented in
+`statsmodels.genmod.cov_struct.Nested`. The implementation uses hierarchical
+prefix sums and rank-one inverse updates instead of the Python dense pair
+matrix. Reference generation uses the BSD-3-Clause statsmodels 0.14.6
+implementation as a numerical comparison where its assumptions apply.
+See `licenses/statsmodels-BSD-3-Clause.txt`.
+
+## Version 0.278.0: Grouped regression
+
+`src/oneway_ls.f90` independently implements grouped regression and
+coefficient-equality tests corresponding to statsmodels
+`sandbox.regression.onewaygls.OneWayLS` (0.14.6), using existing Fortran
+OLS/WLS and standard statistical formulas. Statsmodels and SciPy supply
+reference values in `tools/generate_oneway_ls_reference.py`. No Python
+implementation source is copied.
+
+## Version 0.279.0: Kernel ridge regression
+
+`src/kernel_ridge.f90` independently implements kernel ridge regression
+corresponding to statsmodels `sandbox.regression.kernridgeregress_class.GaussProcess`
+(0.14.6), using the upstream RBF scale and default ridge convention and
+standard linear algebra formulas. Statsmodels, NumPy and SciPy are used
+by `tools/generate_kernel_ridge_reference.py` for numerical references. No
+Python implementation source is copied.
+
+## Version 0.280.0: Orthogonal-series density estimation
+
+`src/density_orthopoly.f90` independently implements the orthogonal
+projection density estimator described by Josef Perktold in statsmodels
+`sandbox.nonparametric.densityorthopoly` (BSD-licensed, version 0.14.6),
+using its Fourier, Chebyshev and Hermite basis conventions. It adds the
+Legendre basis, explicit change-of-variables density Jacobians, least-squares
+cross-validation and positive-part normalization. The numerical reference
+generator uses statsmodels, NumPy and SciPy. No Python implementation source
+is copied.
+
+## Version 0.281.0: Maximum product-of-spacings estimation
+
+`src/maximum_spacing.f90` independently implements the objective of
+`statsmodels.sandbox.distributions.estimators.logmps` and `fit_mps`
+(statsmodels 0.14.6, Josef Perktold, BSD). The optional multiplicity-weighted
+tie convention follows SciPy's generalized product-spacing objective.
+The Moran test uses the Cheng and Stephens (1989), Biometrika 76, 385–392,
+approximation with exact Dirichlet null moments. Sorting, small SPD inversion
+and incomplete gamma routines are reused from this project's `iv_gmm.f90`.
+No third-party Python implementation source is copied.
+
+## Version 0.282.0: Binned continuous-distribution fitting
+
+`src/binned_distribution.f90` independently implements the multinomial
+likelihood and minimum-distance criteria of `fitbinned` and `fitbinnedgmm`
+in statsmodels `sandbox.distributions.estimators` (0.14.6, Josef Perktold,
+BSD). The legacy weights reproduce upstream; two-step inverse-probability
+weights and multinomial covariance are added. Stable exponential differences,
+Cholesky and chi-square tails use the bundled SciFort implementation. The
+reference generator uses NumPy, SciPy and statsmodels. No third-party Python
+implementation source is copied.
+
+## Version 0.283.0: Transformed continuous distributions
+
+`src/transformed_distribution.f90` independently implements the continuous
+change-of-variables distribution constructions in statsmodels
+`sandbox.distributions.extras.Transf_gen` and `TransfTwo_gen` (0.14.6,
+Josef Perktold, BSD). Adds analytic monotone density, clipped inverse
+branches, log-domain probabilities, inferred support and quantile inversion.
+The numerical reference generator uses NumPy, SciPy and statsmodels.
+No third-party Python implementation source is copied.
+
+## Version 0.284.0: Azzalini skew distributions
+
+`src/skew_distributions.f90` independently implements the distribution
+definitions of `SkewNorm_gen` and `ACSkewT_gen` in statsmodels
+`sandbox.distributions.extras` (0.14.6, BSD). The skew-t distribution is
+due to Azzalini and Capitanio (2003), JRSS B 65, 367–389. Numerical
+probability integration and analytic moments are independently implemented;
+normal and Student t special functions are reused from bundled SciFort.
+Gamma random sampling follows Marsaglia and Tsang (2000), ACM TOMS 26,
+363–372. The reference generator uses SciPy and statsmodels. No third-party
+Python implementation source is copied.
+
+## Panel regression (v0.286.0)
+
+`src/panel_regression.f90` is an independent MIT implementation of panel
+regression mathematics motivated by statsmodels 0.14.6
+`statsmodels.sandbox.panel.panelmod` (`PanelModel`, `repanel_cov`) and the
+standard within/between variance-component estimators. It reuses the
+existing Fortran OLS and sandwich routines. No upstream Python source was
+copied into the implementation. The Python reference generator uses
+statsmodels OLS/GLS, sandwich covariance and the bundled Grunfeld dataset,
+plus NumPy and SciPy for independent numerical reference calculations.
+The statsmodels dataset is used to generate a small regression fixture.
+
+## Panel AR(1) regression (v0.287.0)
+
+`src/panel_ar1.f90` is an independent MIT implementation of panel AR(1)
+regression motivated by `statsmodels.sandbox.regression.ar_panel.PanelAR1`
+in statsmodels 0.14.6 and standard Cochrane–Orcutt and Prais–Winsten
+transformations. It uses the existing SciFort SVD and distribution
+utilities. No Python implementation source is copied. The reference
+generator uses NumPy, SciPy and statsmodels OLS/GLS and the upstream
+conditional objective.
+
+## Short-panel feasible GLS (v0.288.0)
+
+`src/short_panel_gls.f90` is an independent MIT implementation of the
+mathematics of `statsmodels.sandbox.panel.panel_short.ShortPanelGLS` and
+`ShortPanelGLS2` (statsmodels 0.14.6), extended with Gaussian conditional
+second-moment updates for unbalanced panels. It reuses existing SciFort
+SVD and distribution routines. No upstream Python source was copied.
+The reference generator uses NumPy, SciPy and the upstream statsmodels
+GLS, ShortPanelGLS and ShortPanelGLS2 implementations for comparisons.
+
+## Information-theoretic statistics (v0.289.0)
+
+`src/infotheo.f90` is an independent MIT implementation of standard discrete
+information-theoretic measures motivated by `statsmodels.sandbox.infotheo`
+(statsmodels 0.14.6). No upstream Python implementation source was copied.
+The reference generator uses mpmath, NumPy, SciPy and working upstream
+Shannon, mutual-information and equal-frequency binning routines.
+
+## Continuous-time diffusion models (v0.290.0)
+
+`src/diffusion.f90` is an independent MIT implementation of standard scalar
+SDE transition and fitting formulas motivated by
+`statsmodels.sandbox.tsa.diffusion` (statsmodels 0.14.6). No upstream Python
+implementation source was copied. The reference generator uses SciPy and
+NumPy and compares the OU transition formula to upstream `OUprocess`.
+
+## Compound Poisson and Merton jump diffusions (v0.291.0)
+
+`src/jump_diffusion.f90` is an independent MIT implementation of standard
+compound-Poisson and Merton Gaussian-jump process formulas, motivated by
+`statsmodels.sandbox.tsa.diffusion.CompoundPoisson` and
+`statsmodels.sandbox.tsa.diffusion2.JumpDiffusionMerton` (statsmodels 0.14.6).
+No upstream Python implementation source was copied. The Poisson sampler
+uses the transformed rejection algorithm described by W. Hoermann (1993).
+Reference tests use NumPy and SciPy.
+
+### Continuous dependence measures (v0.297.0)
+
+`src/mv_measures.f90` is an independent MIT implementation of the Gaussian KDE
+and histogram information estimators described in statsmodels
+`sandbox.distributions.mv_measures` (statsmodels 0.14.6, BSD-3-Clause).
+The reference generator imports statsmodels and SciPy for comparisons; neither
+is required by the Fortran library at runtime. No upstream source code is copied.
+
+
+## Version 0.299.0: Mixture and clipped distributions
+
+`src/otherdist.f90` independently implements the mixture and clipping
+constructions described by Josef Perktold in statsmodels
+`sandbox.distributions.otherdist` (0.14.6, BSD-3-Clause), using standard
+probability formulas. The Fortran implementation adds normalized finite
+truncation, log-domain tails, generalized quantiles, component sampling,
+and explicit point-mass methods. The reference generator uses SciPy, NumPy
+and statsmodels. No upstream Python implementation source is copied.
+
+## Version 0.302.0: Functional-form specification tests
+
+`src/functional_form.f90` independently implements the kernel residual-product
+statistic described by `TestFForm` in statsmodels
+`sandbox.nonparametric.kernel_extras` (0.14.6, BSD-3-Clause) and standard Mammen
+wild-bootstrap formulas. It uses symmetric full-sample category counts,
+log-domain pair weights, bandwidth grid search and model-refitting callbacks.
+The reference generator cross-checks upstream statistic evaluations. No
+upstream Python source is copied into the Fortran implementation.
+
+## Version 0.304.0: Multivariate elliptical distributions
+
+`src/mv_elliptical.f90` independently implements standard multivariate normal
+and Student-t distribution formulas, motivated by Josef Perktold's classes in
+`statsmodels.sandbox.distributions.mv_normal` (statsmodels 0.14.6, BSD-3-Clause).
+No upstream Python source is copied. The reference generator imports
+SciPy, NumPy, mpmath and statsmodels.
+
+## Version 0.305.0: Multivariate elliptical distribution fitting
+
+`src/mv_elliptical_fit.f90` is an independent implementation of Gaussian MLE
+and the normal-gamma latent-scale EM/ECME algorithm, extending the existing
+`statsmodels.sandbox.distributions.mv_normal` distribution interfaces. No
+third-party source code or numerical tables were added. The reference
+generator uses NumPy and SciPy (joint likelihood optimization and density
+evaluation).

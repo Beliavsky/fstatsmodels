@@ -7,6 +7,7 @@ module statsmodels_glm_negative_binomial
     use, intrinsic :: iso_fortran_env, only : dp => real64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
     use statsmodels_regression, only : regression_results, wls, add_constant
+    use statsmodels_binary_margins, only: count_mean_marginal_effects, binary_marginal_effects_results
     implicit none
     private
     public :: glm_negative_binomial_log, glm_negative_binomial_results
@@ -36,10 +37,37 @@ module statsmodels_glm_negative_binomial
         logical :: converged = .false.              !! Whether IRLS converged
         logical :: inserted_intercept = .false.     !! Whether a leading one column was inserted
         character(len=180) :: message = 'Not fitted' !! Explanatory status
+        real(dp), allocatable :: exog(:,:), offset(:) !! Training design and combined offset
     contains
+        procedure :: get_margeff => glm_nb_marginal_effects
         procedure :: predict => glm_nb_predict
     end type glm_negative_binomial_results
 contains
+    function glm_nb_marginal_effects(self,x,at,method,dummy,count,atexog,alpha,offset,exposure) result(res)
+        class(glm_negative_binomial_results), intent(in) :: self
+        real(dp), intent(in), optional :: x(:,:), atexog(:,:), alpha, offset(:), exposure(:)
+        character(len=*), intent(in), optional :: at, method
+        logical, intent(in), optional :: dummy, count
+        type(binary_marginal_effects_results) :: res
+        real(dp), allocatable :: design(:,:), fixed(:)
+        res%message='Need a successful NB fit and reference design'
+        if (self%status/=0.or..not.allocated(self%params)) return
+        if (present(x)) then
+            design=x
+        else if (allocated(self%exog)) then
+            design=self%exog
+        else
+            return
+        end if
+        if (present(offset)) then
+            fixed=offset
+        else if (.not.present(exposure).and..not.present(x).and..not.present(atexog)) then
+            if (allocated(self%offset)) fixed=self%offset
+        end if
+        res=count_mean_marginal_effects(self%params,design,self%cov_params,self%inserted_intercept, &
+            at,method,dummy,count,atexog,alpha,fixed,exposure)
+    end function glm_nb_marginal_effects
+
     function glm_negative_binomial_log(y,x,alpha,add_intercept,offset,exposure, &
                                        freq_weights,var_weights,max_iter,tol) result(fit)
         !! Fit a log-linked NB2 GLM with known alpha and scale fixed to 1.
@@ -203,6 +231,8 @@ contains
             fit%status=2
             return
         end if
+        fit%exog=design
+        fit%offset=extra
         fit%params=beta
         fit%cov_params=stepfit%normalized_cov_params
         fit%message='Final NB2 covariance matrix contains nonpositive diagonal'

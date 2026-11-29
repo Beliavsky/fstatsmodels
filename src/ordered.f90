@@ -3,7 +3,8 @@
 ! No statsmodels source code copied.  Categories are 0,1,...,J-1.
 module statsmodels_ordered
     use, intrinsic :: iso_fortran_env, only: real64
-    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
+    use scifort_normal, only: normal_isf
     use statsmodels_regression, only: ols, regression_results
     use scifort_linalg, only: cholesky_lower, solve_lower, linalg_status_success
     implicit none
@@ -12,6 +13,8 @@ module statsmodels_ordered
     real(dp), parameter :: sqrt2=1.4142135623730950488016887242097_dp
     real(dp), parameter :: invsqrt2pi=0.3989422804014326779399460599344_dp
     public :: ordered_results, ordered_logit_fit, ordered_probit_fit, ordered_fit
+
+    public :: ordered_marginal_effects, ordered_marginal_effects_results
 
     interface ordered_fit
         module procedure ordered_fit_integer, ordered_fit_real
@@ -23,8 +26,26 @@ module statsmodels_ordered
         module procedure ordered_probit_integer, ordered_probit_real
     end interface
 
+    type :: ordered_marginal_effects_results
+        integer :: status=1
+        integer :: n_eval=0, n_categories=0
+        character(len=160) :: message='Not evaluated'
+        character(len=8) :: at='overall'
+        character(len=4) :: method='dydx'
+        real(dp) :: alpha=0.05_dp
+        logical :: has_inference=.false.
+        integer, allocatable :: regressor_index(:)   !! 1-based index in full design
+        integer, allocatable :: regressor_type(:)    !! 0 continuous, 1 binary, 2 count
+        real(dp), allocatable :: margeff(:,:)        !! (nonconstant regressors,J)
+        real(dp), allocatable :: margeff_obs(:,:,:)  !! (n_eval,nonconstant regressors,J), at=all
+        real(dp), allocatable :: jacobian(:,:)       !! category-major effects; slopes then transformed cuts
+        real(dp), allocatable :: margeff_cov(:,:), margeff_se(:,:), zvalues(:,:), pvalues(:,:)
+        real(dp), allocatable :: lower(:,:), upper(:,:)
+    end type ordered_marginal_effects_results
+
     type :: ordered_results
         !! Ordered regression MLE; params=[beta, first_cut, log(successive_cut_gaps)].
+        real(dp), allocatable :: exog(:,:)           !! original training design
         real(dp), allocatable :: params(:)           !! statsmodels-compatible unconstrained coordinates
         real(dp), allocatable :: thresholds(:)       !! finite cutpoints, size J-1, strictly increasing
         real(dp), allocatable :: bse(:)              !! observed-information standard errors of params
@@ -48,6 +69,7 @@ module statsmodels_ordered
     contains
         procedure :: predict_proba => ordered_predict_proba
         procedure :: predict => ordered_predict
+        procedure :: get_margeff => ordered_get_margeff
     end type ordered_results
 contains
     function ordered_logit_integer(y,x,max_iter,tol) result(fit)
@@ -223,6 +245,7 @@ contains
         fit%llf=loglik
         fit%aic=-2.0_dp*loglik+2.0_dp*real(m,dp)
         fit%bic=-2.0_dp*loglik+log(real(n,dp))*real(m,dp)
+        fit%exog=x
         fit%status=0
         fit%message='OK'
     end function ordered_fit_integer
@@ -509,4 +532,497 @@ contains
         p=self%predict_proba(new_exog)
         mean_category=matmul(p,[(real(j-1,dp),j=1,self%n_categories)])
     end function ordered_predict
+    function ordered_get_margeff(fit,x,at,method,dummy,count,atexog,alpha) result(res)
+        !! Marginal effects on each outcome probability (or log probability).
+        !! x optionally replaces the training design used to identify variable types.
+        class(ordered_results), intent(in) :: fit
+        real(dp), intent(in), optional :: x(:,:)
+        character(len=*), intent(in), optional :: at,method
+        logical, intent(in), optional :: dummy,count
+        real(dp), intent(in), optional :: atexog(:,:)
+        real(dp), intent(in), optional :: alpha
+        type(ordered_marginal_effects_results) :: res
+        real(dp), allocatable :: reference(:,:), design(:,:), row(:), tmp(:), &
+            row0(:), row1(:), effect(:,:), jac(:,:), cov(:,:), intermediate(:,:), &
+            cuts(:), cutjac(:,:), val(:), eta_grad(:), value_grad(:,:), eta_jac(:,:), &
+            v0(:), v1(:), g0(:,:), g1(:,:), work_grad(:), work_jac(:,:)
+        integer, allocatable :: indices(:), kinds(:)
+        logical :: discrete, counts, logy, logx, per_obs, valid, binary
+        integer :: k,j,n,r,m,d,h,i,c,v,idx
+        real(dp) :: fac,step,critical,variance,roundoff,nan,invn,lower,upper
+        character(len=:), allocatable :: where_at,transform
+
+        res%message='Need a successful ordered fit with finite coefficients'
+        if (fit%status/=0.or..not.allocated(fit%params)) return
+        k=fit%n_exog; m=size(fit%params); j=m-k+1
+        if (k<1.or.j<2.or..not.all(ieee_is_finite(fit%params))) return
+        if (fit%link/='logit'.and.fit%link/='probit') return
+        res%message='Invalid transformed cutpoints'
+        allocate(cuts(j-1),cutjac(j-1,m)); cutjac=0.0_dp
+        if (any(abs(fit%params(k+2:))>700.0_dp)) return
+        call ordered_thresholds(fit%params,k,cuts)
+        if (.not.all(ieee_is_finite(cuts))) return
+        if (any(cuts(2:)<=cuts(:j-2))) return
+        cutjac(:,k+1)=1.0_dp
+        do h=2,j-1
+            cutjac(h:,k+h)=exp(fit%params(k+h))
+        end do
+        res%message='Invalid marginal-effect evaluation option or transformation'
+        where_at='overall'; transform='dydx'
+        if (present(at)) where_at=trim(adjustl(at))
+        if (present(method)) transform=trim(adjustl(method))
+        select case(where_at)
+        case('overall','mean','median','zero','all')
+        case default
+            return
+        end select
+        select case(transform)
+        case('dydx','eydx','dyex','eyex')
+        case default
+            return
+        end select
+        res%at=where_at; res%method=transform
+        logy=transform(1:2)=='ey'; logx=transform(3:4)=='ex'; per_obs=where_at=='all'
+        discrete=.false.; counts=.false.
+        if (present(dummy)) discrete=dummy
+        if (present(count)) counts=count
+        res%message='Discrete effects require dydx or eydx and overall, mean or all'
+        if ((discrete.or.counts).and.(logx.or.where_at=='median'.or.where_at=='zero')) return
+        res%alpha=0.05_dp
+        if (present(alpha)) res%alpha=alpha
+        res%message='alpha must be finite, strictly between zero and one'
+        if (.not.ieee_is_finite(res%alpha)) return
+        if (res%alpha<=0.0_dp.or.res%alpha>=1.0_dp.or.0.5_dp*res%alpha<=0.0_dp) return
+        res%message='Supply a finite reference design (or fit a model with a stored design)'
+        if (present(x)) then
+            call ordered_margins_design(x,k,reference,valid)
+            if (.not.valid) return
+        else if (allocated(fit%exog)) then
+            call ordered_margins_design(fit%exog,k,reference,valid)
+            if (.not.valid) return
+        else
+            return
+        end if
+        allocate(indices(k),kinds(k)); r=0
+        do h=1,k
+            lower=minval(reference(:,h)); upper=maxval(reference(:,h))
+            if (lower==upper) cycle ! exclude all constant columns, not just an intercept
+            r=r+1; indices(r)=h; kinds(r)=0
+            binary=lower==0.0_dp.and.upper==1.0_dp.and.all(reference(:,h)==anint(reference(:,h)))
+            if (binary.and.discrete) kinds(r)=1
+            if (counts.and..not.binary.and.lower>=0.0_dp.and. &
+                all(reference(:,h)==anint(reference(:,h)))) kinds(r)=2
+        end do
+        res%message='No nonconstant regressors in the reference design'
+        if (r==0) return
+        res%regressor_index=indices(:r); res%regressor_type=kinds(:r)
+        res%message='Invalid evaluation design'
+        if (present(atexog)) then
+            call ordered_margins_design(atexog,k,design,valid)
+            if (.not.valid) return
+        else
+            design=reference
+        end if
+        n=size(design,1)
+        select case(where_at)
+        case('mean')
+            ! Scale before summing to avoid overflowing the unscaled column sums.
+            design=reshape(sum(design/real(n,dp),dim=1),[1,k])
+        case('median')
+            allocate(tmp(n),row(k))
+            do h=1,k
+                tmp=design(:,h)
+                call ordered_margins_sort(tmp,1,n)
+                row(h)=0.5_dp*tmp((n+1)/2)+0.5_dp*tmp(n/2+1)
+            end do
+            design=reshape(row,[1,k]); deallocate(tmp,row)
+        case('zero')
+            allocate(row(k)); row=reference(1,:)
+            row(indices(:r))=0.0_dp
+            design=reshape(row,[1,k]); deallocate(row)
+        end select
+        n=size(design,1); d=r*j; res%n_eval=n; res%n_categories=j
+        invn=1.0_dp/real(n,dp)
+        allocate(row(k),row0(k),row1(k),effect(r,j),val(j),eta_grad(j),value_grad(j,m),eta_jac(j,m), &
+            v0(j),v1(j),g0(j,m),g1(j,m),work_grad(j),work_jac(j,m))
+        if (per_obs) then
+            allocate(res%margeff_obs(n,r,j))
+        else
+            allocate(res%margeff(r,j),jac(d,m)); res%margeff=0.0_dp; jac=0.0_dp
+        end if
+        res%message='Nonfinite probability or marginal-effect calculation'
+        do i=1,n
+            row=design(i,:)
+            call ordered_margin_row(row,fit%params(:k),cuts,cutjac,fit%link,logy, &
+                val,eta_grad,value_grad,eta_jac,valid)
+            if (.not.valid) return
+            do v=1,r
+                h=indices(v)
+                if (kinds(v)==0) then
+                    fac=1.0_dp
+                    if (logx) fac=row(h)
+                    effect(v,:)=fac*fit%params(h)*eta_grad
+                    if (per_obs) cycle
+                    do c=1,j
+                        idx=(c-1)*r+v
+                        jac(idx,:)=jac(idx,:)+invn*fac*fit%params(h)*eta_jac(c,:)
+                        jac(idx,h)=jac(idx,h)+invn*fac*eta_grad(c)
+                    end do
+                else
+                    row0=row; row1=row; step=1.0_dp
+                    if (kinds(v)==1) then
+                        row0(h)=0.0_dp; row1(h)=1.0_dp
+                    else
+                        row0(h)=row(h)-1.0_dp; row1(h)=row(h)+1.0_dp; step=0.5_dp
+                    end if
+                    ! Evaluate log probabilities for stable contrasts, and their gradients.
+                    call ordered_margin_row(row0,fit%params(:k),cuts,cutjac,fit%link,.true., &
+                        v0,work_grad,g0,work_jac,valid)
+                    if (.not.valid) return
+                    call ordered_margin_row(row1,fit%params(:k),cuts,cutjac,fit%link,.true., &
+                        v1,work_grad,g1,work_jac,valid)
+                    if (.not.valid) return
+                    if (logy) then
+                        effect(v,:)=step*(v1-v0)
+                    else
+                        do c=1,j
+                            effect(v,c)=step*ordered_exp_diff(v1(c),v0(c))
+                            g1(c,:)=exp(v1(c))*g1(c,:)
+                            g0(c,:)=exp(v0(c))*g0(c,:)
+                        end do
+                    end if
+                    if (per_obs) cycle
+                    do c=1,j
+                        idx=(c-1)*r+v
+                        jac(idx,:)=jac(idx,:)+invn*step*(g1(c,:)-g0(c,:))
+                    end do
+                end if
+            end do
+            if (.not.all(ieee_is_finite(effect))) return
+            if (per_obs) then
+                res%margeff_obs(i,:,:)=effect
+            else
+                res%margeff=res%margeff+invn*effect
+            end if
+        end do
+        res%status=0; res%message='OK'
+        if (per_obs) return
+        if (.not.all(ieee_is_finite(jac)).or..not.all(ieee_is_finite(res%margeff))) then
+            res%status=2; res%message='Nonfinite marginal effects or Jacobian'; return
+        end if
+        res%jacobian=jac
+        if (.not.allocated(fit%cov_params)) then
+            res%message='OK; coefficient covariance unavailable, point estimates only'
+            return
+        end if
+        res%status=2; res%message='Invalid coefficient covariance or delta-method variance'
+        if (any(shape(fit%cov_params)/=[m,m])) return
+        if (.not.all(ieee_is_finite(fit%cov_params))) return
+        cov=0.5_dp*fit%cov_params+0.5_dp*transpose(fit%cov_params)
+        intermediate=matmul(jac,cov)
+        res%margeff_cov=matmul(intermediate,transpose(jac))
+        if (.not.all(ieee_is_finite(res%margeff_cov))) return
+        res%margeff_cov=0.5_dp*res%margeff_cov+0.5_dp*transpose(res%margeff_cov)
+        allocate(res%margeff_se(r,j),res%zvalues(r,j),res%pvalues(r,j),res%lower(r,j),res%upper(r,j))
+        critical=normal_isf(0.5_dp*res%alpha)
+        nan=ieee_value(0.0_dp,ieee_quiet_nan)
+        do c=1,j
+            do v=1,r
+                idx=(c-1)*r+v
+                variance=res%margeff_cov(idx,idx)
+                roundoff=128.0_dp*epsilon(1.0_dp)*sum(abs(intermediate(idx,:)*jac(idx,:)))
+                if (variance< -roundoff) return
+                variance=max(variance,0.0_dp); res%margeff_cov(idx,idx)=variance
+                res%margeff_se(v,c)=sqrt(variance)
+                res%lower(v,c)=res%margeff(v,c)-critical*res%margeff_se(v,c)
+                res%upper(v,c)=res%margeff(v,c)+critical*res%margeff_se(v,c)
+                res%zvalues(v,c)=nan; res%pvalues(v,c)=nan
+                if (variance>0.0_dp) then
+                    res%zvalues(v,c)=res%margeff(v,c)/res%margeff_se(v,c)
+                    res%pvalues(v,c)=erfc(abs(res%zvalues(v,c))/sqrt(2.0_dp))
+                end if
+            end do
+        end do
+        res%has_inference=.true.; res%status=0; res%message='OK'
+    end function ordered_get_margeff
+
+    function ordered_marginal_effects(params,x,link,cov_params,at,method,dummy,count,atexog,alpha) result(res)
+        !! Use externally estimated slopes and transformed thresholds; no intercept.
+        real(dp), intent(in) :: params(:)
+        real(dp), intent(in) :: x(:,:)
+        character(len=*), intent(in) :: link
+        real(dp), optional, intent(in) :: cov_params(:,:)
+        character(len=*), optional, intent(in) :: at,method
+        logical, optional, intent(in) :: dummy,count
+        real(dp), optional, intent(in) :: atexog(:,:),alpha
+        type(ordered_marginal_effects_results) :: res
+        type(ordered_results) :: fit
+        fit%params=params
+        fit%n_exog=size(x,2)
+        fit%status=0
+        if (link/='logit'.and.link/='probit') then
+            res%message='Link must be logit or probit'
+            return
+        end if
+        fit%link=link
+        if (present(cov_params)) fit%cov_params=cov_params
+        res=fit%get_margeff(x,at,method,dummy,count,atexog,alpha)
+    end function ordered_marginal_effects
+
+    subroutine ordered_margins_design(x,k,design,valid)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: k
+        real(dp), allocatable, intent(out) :: design(:,:)
+        logical, intent(out) :: valid
+        valid=.false.
+        if (size(x,1)<1.or.size(x,2)/=k) return
+        if (.not.all(ieee_is_finite(x))) return
+        design=x
+        valid=.true.
+    end subroutine ordered_margins_design
+
+    pure elemental function ordered_log1p(x) result(y)
+        real(dp), intent(in) :: x
+        real(dp) :: y,t
+        t=1.0_dp+x
+        if (t==1.0_dp) then
+            y=x
+        else
+            y=log(t)*(x/(t-1.0_dp))
+        end if
+    end function ordered_log1p
+
+    pure elemental function ordered_neg_expm1(x) result(y)
+        !! 1-exp(x), x <= 0; avoid cancellation near zero.
+        real(dp), intent(in) :: x
+        real(dp) :: y
+        if (abs(x)<1.0e-4_dp) then
+            y=-x*(1.0_dp+x*(0.5_dp+x*(1.0_dp/6.0_dp+x*(1.0_dp/24.0_dp+x/120.0_dp))))
+        else
+            y=1.0_dp-exp(x)
+        end if
+    end function ordered_neg_expm1
+
+    pure function ordered_exp_diff(a,b) result(y)
+        real(dp), intent(in) :: a,b
+        real(dp) :: y
+        if (a>=b) then
+            y=exp(a)*ordered_neg_expm1(b-a)
+        else
+            y=-exp(b)*ordered_neg_expm1(a-b)
+        end if
+    end function ordered_exp_diff
+
+    pure function ordered_log1mexp(x) result(y)
+        real(dp), intent(in) :: x
+        real(dp) :: y
+        if (x< -0.6931471805599453_dp) then
+            y=ordered_log1p(-exp(x))
+        else
+            y=log(ordered_neg_expm1(x))
+        end if
+    end function ordered_log1mexp
+
+    pure subroutine ordered_mills(a,r,excess)
+        !! a >= 30: inverse Mills ratio for Phi(-a) and r-a, without cancellation.
+        real(dp), intent(in) :: a
+        real(dp), intent(out) :: r,excess
+        real(dp) :: inv,u
+        inv=1.0_dp/a; u=inv*inv
+        excess=inv*(1.0_dp+u*(-2.0_dp+u*(10.0_dp+u*(-74.0_dp+706.0_dp*u))))
+        r=a+excess
+    end subroutine ordered_mills
+
+    pure function ordered_logcdf(z,link) result(y)
+        real(dp), intent(in) :: z
+        character(len=*), intent(in) :: link
+        real(dp) :: y,small,t
+        if (link=='logit') then
+            y=-ordered_log1p(exp(-abs(z)))
+            if (z<0.0_dp) y=y+z
+        else
+            t=abs(z)/sqrt2
+            small=log(0.5_dp*erfc_scaled(t))-t*t
+            if (z<=0.0_dp) then
+                y=small
+            else
+                y=ordered_log1p(-exp(small))
+            end if
+        end if
+    end function ordered_logcdf
+
+    pure subroutine ordered_density_log(z,link,lf,slope)
+        real(dp), intent(in) :: z
+        character(len=*), intent(in) :: link
+        real(dp), intent(out) :: lf,slope
+        if (link=='logit') then
+            lf=-abs(z)-2.0_dp*ordered_log1p(exp(-abs(z)))
+            slope=-tanh(0.5_dp*z)
+        else
+            lf=log(invsqrt2pi)-0.5_dp*z*z
+            slope=-z
+        end if
+    end subroutine ordered_density_log
+
+    subroutine ordered_margin_row(row,beta,cuts,cutjac,link,logy,val,eta_grad,value_grad,eta_jac,valid)
+        !! Per-category P or log P, derivative with respect to eta, and parameter Jacobians.
+        real(dp), intent(in) :: row(:),beta(:),cuts(:),cutjac(:,:)
+        character(len=*), intent(in) :: link
+        logical, intent(in) :: logy
+        real(dp), intent(out) :: val(:),eta_grad(:),value_grad(:,:),eta_jac(:,:)
+        logical, intent(out) :: valid
+        real(dp) :: eta,z(size(cuts)),lf(size(cuts)),slope(size(cuts)), &
+            bound_jac(size(cuts),size(cutjac,2)),a,b,lp,fl,fu,sl,su,q,delta, &
+            lower_tail,upper_tail,mills,excess,dlogf,dlogp,adjustment,dominant,remote
+        integer :: c,j,k,h
+        valid=.false.; k=size(row); j=size(cuts)+1
+        eta=dot_product(row,beta); z=cuts-eta
+        if (.not.all(ieee_is_finite(z))) return
+        ! Bound arguments to a range in which squared probit predictors are safe.
+        if (any(abs(z)>1.0e6_dp)) return
+        if (any(z(2:)<=z(:j-2))) return
+        bound_jac=cutjac
+        do h=1,k
+            bound_jac(:,h)=-row(h)
+        end do
+        do h=1,j-1
+            call ordered_density_log(z(h),link,lf(h),slope(h))
+        end do
+        do c=1,j
+            if (c==1) then
+                lp=ordered_logcdf(z(1),link)
+            else if (c==j) then
+                lp=ordered_logcdf(-z(j-1),link)
+            else if (link=='logit') then
+                lp=ordered_logcdf(z(c),link)+ordered_logcdf(-z(c-1),link)+ &
+                    ordered_log1mexp(z(c-1)-z(c))
+            else
+                lower_tail=exp(ordered_logcdf(z(c-1),link))
+                upper_tail=exp(ordered_logcdf(-z(c),link))
+                if (lower_tail+upper_tail<0.5_dp) then
+                    lp=ordered_log1p(-lower_tail-upper_tail)
+                else if (z(c)< -30.0_dp.or.z(c-1)>30.0_dp) then
+                    if (z(c)< -30.0_dp) then
+                        dominant=-z(c); remote=-z(c-1)
+                    else
+                        dominant=z(c-1); remote=z(c)
+                    end if
+                    dlogf=-0.5_dp*(remote-dominant)*(remote+dominant)
+                    dlogp=dlogf+log(erfc_scaled(remote/sqrt2)/erfc_scaled(dominant/sqrt2))
+                    if (dlogp>=0.0_dp) return
+                    lp=ordered_logcdf(-dominant,link)+ordered_log1mexp(dlogp)
+                else if (z(c-1)>=0.0_dp) then
+                    a=ordered_logcdf(-z(c-1),link); b=ordered_logcdf(-z(c),link)
+                    if (b>=a) return
+                    lp=a+ordered_log1mexp(b-a)
+                else
+                    a=ordered_logcdf(z(c),link); b=ordered_logcdf(z(c-1),link)
+                    if (b>=a) return
+                    lp=a+ordered_log1mexp(b-a)
+                end if
+            end if
+            if (.not.ieee_is_finite(lp)) return
+            fl=0.0_dp; fu=0.0_dp; sl=0.0_dp; su=0.0_dp
+            if (c>1) then
+                a=lf(c-1)
+                if (logy) a=a-lp
+                if (a>log(huge(1.0_dp))) return
+                fl=exp(a); sl=slope(c-1)
+            end if
+            if (c<j) then
+                a=lf(c)
+                if (logy) a=a-lp
+                if (a>log(huge(1.0_dp))) return
+                fu=exp(a); su=slope(c)
+            end if
+            q=fl-fu
+            val(c)=exp(lp)
+            if (logy) then
+                val(c)=lp
+                ! Quotient rule: d(f_l/P - f_u/P)/d theta.
+                sl=sl+q; su=su+q
+                if (link=='logit') then
+                    ! Exact identity for logit: eta derivative = F(lower) - S(upper).
+                    lower_tail=0.0_dp; upper_tail=0.0_dp
+                    if (c>1) lower_tail=exp(ordered_logcdf(z(c-1),link))
+                    if (c<j) upper_tail=exp(ordered_logcdf(-z(c),link))
+                    q=lower_tail-upper_tail
+                else if (c==1) then
+                    if (z(1)< -30.0_dp) then
+                        call ordered_mills(-z(1),mills,excess)
+                        fu=mills; q=-mills; su=-excess
+                    end if
+                else if (c==j) then
+                    if (z(j-1)>30.0_dp) then
+                        call ordered_mills(z(j-1),mills,excess)
+                        fl=mills; q=mills; sl=excess
+                    end if
+                else if (z(c)< -30.0_dp.or.z(c-1)>30.0_dp) then
+                    ! Entire interval lies in a remote normal tail. Express endpoint
+                    ! density ratios using scaled erfc, and compute the small difference
+                    ! between Mills ratio and location without subtracting large numbers.
+                    if (z(c)< -30.0_dp) then
+                        dominant=-z(c); remote=-z(c-1)
+                    else
+                        dominant=z(c-1); remote=z(c)
+                    end if
+                    call ordered_mills(dominant,mills,excess)
+                    dlogf=-0.5_dp*(remote-dominant)*(remote+dominant)
+                    dlogp=dlogf+log(erfc_scaled(remote/sqrt2)/erfc_scaled(dominant/sqrt2))
+                    delta=ordered_neg_expm1(dlogp)
+                    if (delta<=0.0_dp) return
+                    adjustment=mills*ordered_exp_diff(dlogf,dlogp)/delta
+                    if (z(c)< -30.0_dp) then
+                        fu=mills/delta; fl=fu*exp(dlogf)
+                        q=-mills+adjustment; su=-excess+adjustment; sl=su+remote-dominant
+                    else
+                        fl=mills/delta; fu=fl*exp(dlogf)
+                        q=mills-adjustment; sl=excess-adjustment; su=sl+dominant-remote
+                    end if
+                end if
+            end if
+            eta_grad(c)=q
+            value_grad(c,:)=0.0_dp; eta_jac(c,:)=0.0_dp
+            if (c>1) then
+                value_grad(c,:)=-fl*bound_jac(c-1,:)
+                eta_jac(c,:)=fl*sl*bound_jac(c-1,:)
+            end if
+            if (c<j) then
+                value_grad(c,:)=value_grad(c,:)+fu*bound_jac(c,:)
+                eta_jac(c,:)=eta_jac(c,:)-fu*su*bound_jac(c,:)
+            end if
+            if (logy.and.link=='logit') then
+                eta_jac(c,:)=0.0_dp
+                if (c>1) eta_jac(c,:)=exp(lf(c-1))*bound_jac(c-1,:)
+                if (c<j) eta_jac(c,:)=eta_jac(c,:)+exp(lf(c))*bound_jac(c,:)
+            end if
+        end do
+        valid=all(ieee_is_finite(val)).and.all(ieee_is_finite(eta_grad)).and. &
+            all(ieee_is_finite(value_grad)).and.all(ieee_is_finite(eta_jac))
+    end subroutine ordered_margin_row
+
+    recursive subroutine ordered_margins_sort(x,lo,hi)
+        real(dp), intent(inout) :: x(:)
+        integer, intent(in) :: lo
+        integer, intent(in) :: hi
+        integer :: i,j
+        real(dp) :: pivot,t
+        if (lo>=hi) return
+        i=lo; j=hi; pivot=x(lo+(hi-lo)/2)
+        do
+            do while (x(i)<pivot)
+                i=i+1
+            end do
+            do while (x(j)>pivot)
+                j=j-1
+            end do
+            if (i>j) exit
+            t=x(i); x(i)=x(j); x(j)=t
+            i=i+1; j=j-1
+            if (i>j) exit
+        end do
+        if (lo<j) call ordered_margins_sort(x,lo,j)
+        if (i<hi) call ordered_margins_sort(x,i,hi)
+    end subroutine ordered_margins_sort
+
 end module statsmodels_ordered

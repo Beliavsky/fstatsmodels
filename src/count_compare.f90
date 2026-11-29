@@ -15,7 +15,7 @@ module statsmodels_count_compare
 
     type :: count_model_comparison_results
         !! AIC and BIC comparisons require identical observed responses and likelihood scales.
-        character(len=12), allocatable :: names(:)   !! 'Poisson', 'NB2', 'ZIP', 'ZINB2', 'HurdlePois', 'HurdleNB2'
+        character(len=12), allocatable :: names(:)   !! 'Poisson', 'NB2', 'ZIP', 'ZINB1' or 'ZINB2', 'HurdlePois', 'HurdleNB1', 'HurdleNB2'
         real(dp), allocatable :: llf(:)              !! maximized log likelihoods
         real(dp), allocatable :: aic(:)              !! Akaike information criteria
         real(dp), allocatable :: bic(:)              !! Bayesian information criteria
@@ -29,14 +29,15 @@ module statsmodels_count_compare
         character(len=160) :: message='Not calculated' !! status / caveat
     end type count_model_comparison_results
 contains
-    function compare_count_models(poisson,nb2,zip,zinb,hurdle_poisson,hurdle_nb2) result(out)
-        !! Compare any 2-6 supplied count-model fits via AIC/BIC, no hypothesis tests.
+    function compare_count_models(poisson,nb2,zip,zinb,hurdle_poisson,hurdle_nb2,hurdle_nb1) result(out)
+        !! Compare any 2-7 supplied count-model fits via AIC/BIC, no hypothesis tests.
         type(glm_results), optional, intent(in) :: poisson !! glm_poisson results
         type(discrete_results), optional, intent(in) :: nb2 !! negative_binomial_fit results
         type(zero_inflated_results), optional, intent(in) :: zip !! zero_inflated_poisson_fit results
         type(zero_inflated_results), optional, intent(in) :: zinb !! zero_inflated_negative_binomial_fit results
         type(hurdle_results), optional, intent(in) :: hurdle_poisson !! hurdle Poisson results
         type(hurdle_results), optional, intent(in) :: hurdle_nb2 !! hurdle NB2 results
+        type(hurdle_results), optional, intent(in) :: hurdle_nb1 !! hurdle NB1 results
         type(count_model_comparison_results) :: out       !! IC table and normalized weights
         integer :: n,j
         n=0
@@ -46,6 +47,7 @@ contains
         if (present(zinb)) n=n+1
         if (present(hurdle_poisson)) n=n+1
         if (present(hurdle_nb2)) n=n+1
+        if (present(hurdle_nb1)) n=n+1
         if (n<2) then
             out%message='Supply at least two count models'
             return
@@ -97,12 +99,12 @@ contains
             end if
         end if
         if (present(zinb)) then
-            if (zinb%status/=0 .or. zinb%model/='zinb2') then
-                out%message='Invalid or unsuccessful ZINB2 fit'
+            if (zinb%status/=0 .or. (zinb%model/='zinb2' .and. zinb%model/='zinb1')) then
+                out%message='Invalid or unsuccessful ZINB fit'
                 return
             end if
             j=j+1
-            out%names(j)='ZINB2'
+            out%names(j)=merge('ZINB1','ZINB2',zinb%model=='zinb1')
             out%llf(j)=zinb%llf
             out%aic(j)=zinb%aic
             out%bic(j)=zinb%bic
@@ -140,6 +142,22 @@ contains
             out%bic(j)=hurdle_nb2%bic
             if (out%nobs==0) out%nobs=hurdle_nb2%nobs
             if (hurdle_nb2%nobs/=out%nobs) then
+                out%message='Models must use the same number of observations'
+                return
+            end if
+        end if
+        if (present(hurdle_nb1)) then
+            if (hurdle_nb1%status/=0 .or. hurdle_nb1%model/='hnb1') then
+                out%message='Invalid or unsuccessful hurdle NB1 fit'
+                return
+            end if
+            j=j+1
+            out%names(j)='HurdleNB1'
+            out%llf(j)=hurdle_nb1%llf
+            out%aic(j)=hurdle_nb1%aic
+            out%bic(j)=hurdle_nb1%bic
+            if (out%nobs==0) out%nobs=hurdle_nb1%nobs
+            if (hurdle_nb1%nobs/=out%nobs) then
                 out%message='Models must use the same number of observations'
                 return
             end if

@@ -7,10 +7,12 @@
 module statsmodels_conditional
     use, intrinsic :: iso_fortran_env, only : real64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use statsmodels_conditional_enet, only: conditional_enet_result, fit_conditional_enet
     implicit none
     private
     integer, parameter :: dp=real64
     public :: conditional_logit_fit, conditional_poisson_fit, conditional_results
+    public :: conditional_logit_fit_regularized, conditional_poisson_fit_regularized
 
     type :: conditional_results
         real(dp), allocatable :: params(:)             !! within-group regression coefficients (p)
@@ -30,6 +32,7 @@ module statsmodels_conditional
         logical :: converged=.false.                 !! optimizer convergence
         character(len=16) :: model=''                 !! logit or poisson
         character(len=160) :: message='Not estimated' !! explanatory diagnostic
+        type(conditional_enet_result) :: regularization
     end type conditional_results
 
 contains
@@ -66,7 +69,54 @@ contains
         res=conditional_fit(y,x,groups,'poisson',offset,max_iter,tol)
     end function conditional_poisson_fit
 
-    function conditional_fit(y,x,groups,model,offset,max_iter,tol) result(res)
+    function conditional_logit_fit_regularized(y,x,groups,alpha,l1_wt,alpha_vector, &
+                                                    offset,start_params,refit,max_iter,max_cd_iter,tol) result(res)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        real(dp), intent(in), optional :: offset(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        real(dp), intent(in), optional :: start_params(:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_cd_iter
+        type(conditional_results) :: res
+        if (any(y/=0 .and. y/=1)) then
+            res%message='ConditionalLogit requires binary (0/1) outcomes'
+            return
+        end if
+        res=conditional_fit(y,x,groups,'logit',offset,max_iter,tol,.true., &
+                            alpha,l1_wt,alpha_vector,start_params,refit,max_cd_iter)
+    end function conditional_logit_fit_regularized
+
+    function conditional_poisson_fit_regularized(y,x,groups,alpha,l1_wt,alpha_vector, &
+                                                    offset,start_params,refit,max_iter,max_cd_iter,tol) result(res)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        real(dp), intent(in), optional :: offset(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        real(dp), intent(in), optional :: start_params(:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_cd_iter
+        type(conditional_results) :: res
+        if (any(y<0)) then
+            res%message='ConditionalPoisson requires nonnegative counts'
+            return
+        end if
+        res=conditional_fit(y,x,groups,'poisson',offset,max_iter,tol,.true., &
+                            alpha,l1_wt,alpha_vector,start_params,refit,max_cd_iter)
+    end function conditional_poisson_fit_regularized
+
+    function conditional_fit(y,x,groups,model,offset,max_iter,tol,regularized, &
+                             alpha,l1_wt,alpha_vector,start_params,refit,max_cd_iter) result(res)
         integer, intent(in) :: y(:)                  !! response counts (n)
         real(dp), intent(in) :: x(:,:)               !! design (n,p)
         integer, intent(in) :: groups(:)             !! group codes (n)
@@ -74,19 +124,28 @@ contains
         real(dp), intent(in), optional :: offset(:)  !! fixed linear predictor offset (n)
         integer, intent(in), optional :: max_iter     !! maximum Newton iterations
         real(dp), intent(in), optional :: tol         !! optimizer tolerance
+        logical, intent(in), optional :: regularized
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        real(dp), intent(in), optional :: start_params(:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_cd_iter
         type(conditional_results) :: res
         integer :: n,p,ng,g,i,j,it,maxit,used,accepted
         integer, allocatable :: labels(:), group_index(:), group_count(:), group_sum(:), group_min(:), group_max(:)
         logical, allocatable :: active(:)
         real(dp), allocatable :: off(:),beta(:), proposed(:),score(:),info(:,:),step(:), inv(:,:)
         real(dp) :: tolerance,llf,llnew,rate,gnorm
-        logical :: ok
+        logical :: ok, do_reg
         n=size(y)
         p=size(x,2)
+        do_reg=.false.
+        if (present(regularized)) do_reg=regularized
         res%model=model
         res%nobs=n
-        if (n<3 .or. p<1 .or. n<=p .or. size(x,1)/=n .or. size(groups)/=n) then
-            res%message='Require y(n), x(n,p), groups(n), n>p>=1; no intercept'
+        if (n<3 .or. p<1 .or. (.not.do_reg .and. n<=p) .or. size(x,1)/=n .or. size(groups)/=n) then
+            res%message='Require y(n), x(n,p), groups(n), p>=1; unpenalized fits require n>p'
             return
         end if
         if (.not. all(ieee_is_finite(x))) then
@@ -150,12 +209,45 @@ contains
             res%nobs_used=res%nobs_used+group_count(g)
         end do
         res%n_groups_used=used
-        if (used<1 .or. res%nobs_used<=p) then
+        if (used<1 .or. (.not.do_reg .and. res%nobs_used<=p)) then
             res%message='No informative groups (all responses constant within groups)'
             return
         end if
         allocate(beta(p),proposed(p),score(p),info(p,p),step(p),inv(p,p))
         beta=0.0_dp
+        if (do_reg) then
+            res%regularization=fit_conditional_enet(evaluate_regularized,p,res%nobs_used,alpha,l1_wt, &
+                alpha_vector,start_params,refit,max_iter,max_cd_iter,tol)
+            res%status=res%regularization%status
+            res%message=res%regularization%message
+            res%converged=res%regularization%converged
+            res%iterations=res%regularization%iterations
+            if (.not.allocated(res%regularization%params)) return
+            beta=res%regularization%params
+            res%params=beta
+            res%llf=res%regularization%llf
+            res%score_norm=res%regularization%score_norm
+            if (res%regularization%refitted) then
+                res%cov_params=res%regularization%cov_params
+                res%bse=sqrt(max(0.0_dp,[(res%cov_params(i,i),i=1,p)]))
+                allocate(res%zvalues(p),res%pvalues(p))
+                res%zvalues=ieee_value(0.0_dp,ieee_quiet_nan)
+                res%pvalues=res%zvalues
+                do i=1,p
+                    if (res%bse(i)<=0.0_dp) cycle
+                    res%zvalues(i)=beta(i)/res%bse(i)
+                    res%pvalues(i)=erfc(abs(res%zvalues(i))/sqrt(2.0_dp))
+                end do
+            end if
+            allocate(res%fittedvalues(n))
+            res%fittedvalues=ieee_value(0.0_dp,ieee_quiet_nan)
+            call conditional_predictions(y,x,off,group_index,active,group_sum,beta,model,res%fittedvalues,ok)
+            if (.not.ok) then
+                res%message='Unable to compute conditional fitted values'
+                res%status=3
+            end if
+            return
+        end if
         do it=1,maxit
             call conditional_evaluate(y,x,off,group_index,active,group_sum,beta,model,llf,score,info,ok)
             if (.not. ok) then
@@ -236,6 +328,15 @@ contains
         res%message='Converged'
         if (.not. res%converged) res%message='Maximum iterations reached; inspect score_norm'
         if (.not. res%converged) res%status=2
+    contains
+        subroutine evaluate_regularized(b,ll,s,h,valid)
+            real(dp), intent(in) :: b(:)
+            real(dp), intent(out) :: ll
+            real(dp), intent(out) :: s(:)
+            real(dp), intent(out) :: h(:,:)
+            logical, intent(out) :: valid
+            call conditional_evaluate(y,x,off,group_index,active,group_sum,b,model,ll,s,h,valid)
+        end subroutine evaluate_regularized
     end function conditional_fit
 
     subroutine conditional_evaluate(y,x,off,gidx,active,group_sum,beta,model,llf,score,info,ok)

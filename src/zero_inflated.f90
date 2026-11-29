@@ -1,14 +1,15 @@
 ! SPDX-License-Identifier: MIT
-! Independently implemented zero-inflated Poisson and NB2 maximum likelihood.
-! Statsmodels-compatible ordering [inflation gamma, count beta, (NB2 alpha)].
-! Only logit inflation and NB-P power p=2 are currently implemented.
+! Independently implemented zero-inflated Poisson and NB-P maximum likelihood.
+! Statsmodels-compatible ordering [inflation gamma, count beta, (NB-P alpha)].
+! Logit or probit inflation; NB-P powers p=1 and p=2.
 module statsmodels_zero_inflated
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_negative_inf
     use statsmodels_count_margins, only: count_marginal_effects, add_count_marginal_inference, &
         count_sandwich_covariance, count_cluster_covariance, count_cluster2_covariance, &
         count_unique_groups, count_unique_pairs, &
-        count_wild_bootstrap_results, count_wild_cluster_bootstrap
+        count_wild_bootstrap_results, count_wild_cluster_bootstrap, inflation_link_valid, &
+        inflation_probability, inflation_logcdf, inflation_derivative, inflation_terms, inflation_start
     use statsmodels_count_restricted, only: count_joint_wald_results, count_joint_wild_results, &
         count_joint_region_results, count_joint_wald_test, count_joint_wild_refit, count_joint_invert_wild, &
         count_restricted_wild_results, count_restricted_wild_refit, &
@@ -16,6 +17,8 @@ module statsmodels_zero_inflated
         count_parametric_lr_results, count_parametric_lr_refit, count_simulate_model, count_invert_parametric_lr
     use statsmodels_regression, only: add_constant, ols, regression_results
     use statsmodels_glm, only: glm_poisson, glm_results
+    use statsmodels_truncated_negbin, only: ordinary_nb_terms, ordinary_poisson_start
+    use scifort_math, only: log1p_safe
     use scifort_linalg, only: cholesky_lower, solve_lower, linalg_status_success
     use scifort_incomplete_gamma, only: gammaincc
     use scifort_incomplete_beta, only: betainc
@@ -27,8 +30,13 @@ module statsmodels_zero_inflated
     real(dp), parameter :: sqrt2=1.4142135623730950488016887242097_dp
     public :: zero_inflated_poisson_fit, zero_inflated_negative_binomial_fit, &
         zero_inflated_results, zero_inflated_diagnostics
+    public :: zero_inflated_negative_binomial_p_fit, zero_inflated_negative_binomial_p_loglike_score
+    public :: zero_inflated_poisson_loglike_score
+    interface zero_inflated_negative_binomial_p_fit
+        module procedure zero_inflated_negative_binomial_fit
+    end interface
     type :: zero_inflated_results
-        !! ZIP/ZINB2 fit; parameter order follows statsmodels.discrete.count_model.
+        !! ZIP/ZINB-P fit; parameter order follows statsmodels.discrete.count_model.
         real(dp), allocatable :: params(:)          !! [gamma, beta, alpha if ZINB], alpha on original scale
         real(dp), allocatable :: bse(:)             !! standard errors from selected covariance
         real(dp), allocatable :: cov_params(:,:)    !! selected covariance: nonrobust, HC0, HC1, cluster, cluster2
@@ -49,10 +57,10 @@ module statsmodels_zero_inflated
         real(dp), allocatable :: pvalues(:)         !! two-sided normal or clustered t p-values
         real(dp), allocatable :: fittedvalues(:)    !! overall fitted E[Y] = (1-pi)*mu
         real(dp), allocatable :: resid_response(:)  !! y - overall fitted E[Y]
-        real(dp), allocatable :: main_mean(:)       !! fitted underlying Poisson / NB2 mean, mu
+        real(dp), allocatable :: main_mean(:)       !! fitted underlying Poisson / NB-P mean, mu
         real(dp), allocatable :: inflation_prob(:)  !! fitted probability of structural zero, pi
         real(dp), allocatable :: prob_zero(:)       !! fitted unconditional probability P(Y=0)
-        real(dp) :: alpha=0.0_dp                   !! estimated NB2 dispersion, or zero for ZIP
+        real(dp) :: alpha=0.0_dp                   !! estimated NB-P dispersion, or zero for ZIP
         real(dp) :: llf=0.0_dp                     !! maximized log likelihood
         real(dp) :: aic=0.0_dp                     !! Akaike information criterion
         real(dp) :: bic=0.0_dp                     !! Bayesian information criterion
@@ -61,12 +69,14 @@ module statsmodels_zero_inflated
         integer :: df_resid=0                     !! nobs minus ALL estimated parameters
         integer :: n_exog=0                       !! number of count-model columns, including constant
         integer :: n_infl=0                       !! number of inflation-model columns
-        integer :: iterations=0                   !! accepted BFGS iterations
+        integer :: iterations=0                   !! accepted optimizer iterations
         integer :: status=1                       !! zero indicates successful optimizer AND covariance
         logical :: converged=.false.              !! whether numerical fit succeeded
         logical :: inserted_intercept=.false.     !! whether a count-model column of ones was inserted
         logical :: default_inflation=.true.       !! true when inflation design was not supplied
-        character(len=6) :: model=''               !! 'zip' or 'zinb2'
+        integer :: p=2                            !! NB variance power (1 or 2), 0 for ZIP
+        character(len=6) :: inflation='logit'     !! structural-zero link
+        character(len=6) :: model=''               !! 'zip', 'zinb1' or 'zinb2'
         character(len=160) :: message='Not fitted'  !! fit status or reason for failure
     contains
         procedure :: predict => zero_inflated_predict
@@ -109,8 +119,8 @@ module statsmodels_zero_inflated
     end type zero_inflated_diagnostics
 contains
     function zero_inflated_poisson_fit(y,x,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
-            groups,cluster_correction,groups2) result(fit)
-        !! Logit-inflated Poisson maximum likelihood; X and inflation designs may differ.
+            groups,cluster_correction,groups2,inflation,start_params) result(fit)
+        !! Zero-inflated Poisson maximum likelihood; X and inflation designs may differ.
         real(dp), intent(in) :: y(:)                 !! nonnegative integer counts represented as real64, length n
         real(dp), intent(in) :: x(:,:)               !! count design (n,k), no automatic constant
         real(dp), optional, intent(in) :: exog_infl(:,:) !! inflation design (n,q), default ones(n,1)
@@ -123,13 +133,15 @@ contains
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        character(len=*), optional, intent(in) :: inflation !! logit (default) or probit
+        real(dp), optional, intent(in) :: start_params(:) !! optional initial coefficients
         type(zero_inflated_results) :: fit            !! fit and inference
         call fit_zero_inflated(y,x,'zip',fit,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
-            groups,cluster_correction,groups2)
+            groups,cluster_correction,groups2,start_params,inflation)
     end function zero_inflated_poisson_fit
     function zero_inflated_negative_binomial_fit(y,x,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
-            groups,cluster_correction,groups2) result(fit)
-        !! Logit-inflated NB2: Var(Y_count)=mu+alpha*mu**2; alpha is estimated.
+            groups,cluster_correction,groups2,p,start_params,inflation) result(fit)
+        !! Zero-inflated NB-P: Var(Y_count)=mu+alpha*mu**p; alpha is estimated.
         real(dp), intent(in) :: y(:)                 !! nonnegative integer counts represented as real64, length n
         real(dp), intent(in) :: x(:,:)               !! count design (n,k)
         real(dp), optional, intent(in) :: exog_infl(:,:) !! inflation design (n,q); default ones(n,1)
@@ -142,15 +154,27 @@ contains
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        integer, optional, intent(in) :: p          !! NB power; defaults to 2
+        real(dp), optional, intent(in) :: start_params(:) !! raw alpha in final position
+        character(len=*), optional, intent(in) :: inflation !! logit or probit
+        integer :: power
+        character(len=5) :: model
         type(zero_inflated_results) :: fit            !! fitted model with dispersion and inference
-        call fit_zero_inflated(y,x,'zinb2',fit,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
-            groups,cluster_correction,groups2)
+        power=2
+        if (present(p)) power=p
+        if (power/=1 .and. power/=2) then
+            fit%message='NB power p must be 1 or 2'
+            return
+        end if
+        model=merge('zinb1','zinb2',power==1)
+        call fit_zero_inflated(y,x,model,fit,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
+            groups,cluster_correction,groups2,start_params,inflation)
     end function zero_inflated_negative_binomial_fit
     subroutine fit_zero_inflated(y,x,model,fit,exog_infl,add_intercept,max_iter,tol,offset,exposure,cov_type, &
-            groups,cluster_correction,groups2)
+            groups,cluster_correction,groups2,start_params,inflation)
         real(dp), intent(in) :: y(:)                !! observed count outcomes
         real(dp), intent(in) :: x(:,:)              !! count design
-        character(len=*), intent(in) :: model      !! zip or zinb2
+        character(len=*), intent(in) :: model      !! zip, zinb1 or zinb2
         type(zero_inflated_results), intent(out) :: fit !! fit results
         real(dp), optional, intent(in) :: exog_infl(:,:) !! inflation design, defaults to intercept
         logical, optional, intent(in) :: add_intercept !! count-model constant, default false
@@ -162,6 +186,8 @@ contains
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        real(dp), optional, intent(in) :: start_params(:) !! raw parameter vector
+        character(len=*), optional, intent(in) :: inflation
         real(dp), allocatable :: design(:,:),infl(:,:),offset_total(:),theta(:),cov(:,:), &
             mu(:),pi(:),score(:),scores_i(:,:)
         real(dp) :: tolerance,mean_y,var_y,base_p0,initial_pi,alpha_start,loglik,scale
@@ -173,6 +199,16 @@ contains
         n=size(y)
         fit%nobs=n
         fit%model=model
+        if (present(inflation)) then
+            if (.not.inflation_link_valid(inflation)) then
+                fit%message='inflation must be logit or probit'
+                return
+            end if
+            fit%inflation=inflation
+        end if
+        fit%p=0
+        if (model=='zinb1') fit%p=1
+        if (model=='zinb2') fit%p=2
         covariance_choice='nonrobust'
         if (present(cov_type)) then
             select case(trim(adjustl(cov_type)))
@@ -245,7 +281,7 @@ contains
             fit%message='Nonfinite count or count-model predictor'
             return
         end if
-        if (any(y<0.0_dp) .or. any(y/=anint(y)) .or. any(y>real(huge(0)/2,dp))) then
+        if (any(y<0.0_dp) .or. any(y/=anint(y)) .or. any(y>real(shiftr(huge(0),1),dp))) then
             fit%message='Counts must be nonnegative, finite, and integer-valued'
             return
         end if
@@ -279,7 +315,7 @@ contains
         end if
         q=size(infl,2)
         m=k+q
-        if (model=='zinb2') m=m+1
+        if (model/='zip') m=m+1
         fit%n_exog=k
         fit%n_infl=q
         if (n<=m) then
@@ -334,8 +370,12 @@ contains
         end if
         allocate(theta(m),cov(m,m))
         theta=0.0_dp
-        initial_poisson=glm_poisson(y,design)
-        if (initial_poisson%status==0) theta(q+1:q+k)=initial_poisson%params
+        if (model=='zip') then
+            initial_poisson=glm_poisson(y,design)
+            if (initial_poisson%status==0) theta(q+1:q+k)=initial_poisson%params
+        else
+            call ordinary_poisson_start(int(y),design,offset_total,theta(q+1:q+k))
+        end if
         mu=exp(max(-30.0_dp,min(30.0_dp,matmul(design,theta(q+1:q+k))+offset_total)))
         base_p0=sum(exp(-mu))/real(n,dp)
         initial_pi=(real(count(y==0.0_dp),dp)/real(n,dp)-base_p0)/max(1.0e-8_dp,1.0_dp-base_p0)
@@ -344,32 +384,47 @@ contains
         do j=1,q
             scale=sum(infl(:,j))/real(n,dp)
             if (abs(scale)>1.0e-12_dp .and. maxval(abs(infl(:,j)-scale))<1.0e-12_dp*abs(scale)) then
-                theta(j)=log(initial_pi/(1.0_dp-initial_pi))/scale
+                theta(j)=inflation_start(initial_pi,fit%inflation)/scale
                 exit
             end if
         end do
-        if (model=='zinb2') then
+        if (model/='zip') then
             mean_y=sum(y)/real(n,dp)
             var_y=sum((y-mean_y)**2)/real(n,dp)
             alpha_start=(var_y-mean_y)*(1.0_dp-initial_pi)/max(1.0e-8_dp,mean_y**2)-initial_pi
+            if (model=='zinb1') alpha_start=alpha_start*mean_y/max(0.25_dp,1.0_dp-initial_pi)
             alpha_start=max(0.15_dp,min(2.0_dp,alpha_start))
             theta(m)=log(alpha_start)
         end if
+        if (present(start_params)) then
+            if (size(start_params)/=m .or. .not.all(ieee_is_finite(start_params))) then
+                fit%message='Invalid start_params shape or values'
+                return
+            end if
+            theta=start_params
+            if (model/='zip') then
+                if (theta(m)<=0.0_dp) then
+                    fit%message='Starting dispersion must be positive'
+                    return
+                end if
+                theta(m)=log(theta(m))
+            end if
+        end if
         call optimize_zero(y,design,infl,offset_total,model,theta,maxit,tolerance, &
-            fit%iterations,fit%gradient_inf_norm,success)
+            fit%iterations,fit%gradient_inf_norm,success,fit%inflation)
         if (.not. success) then
             fit%message='Zero-inflated maximum-likelihood optimizer did not converge'
             return
         end if
         fit%converged=.true.
-        call zero_covariance(y,design,infl,offset_total,model,theta,cov,info)
+        call zero_covariance(y,design,infl,offset_total,model,theta,cov,info,fit%inflation)
         if (info/=linalg_status_success) then
             fit%message='Observed information is singular or not positive definite'
             fit%converged=.false.
             return
         end if
         fit%params=theta
-        if (model=='zinb2') then
+        if (model/='zip') then
             fit%alpha=exp(theta(m))
             fit%params(m)=fit%alpha
             cov(m,:)=cov(m,:)*fit%alpha
@@ -390,13 +445,13 @@ contains
         fit%cov_params_nonrobust=cov
         fit%cov_params=cov
         if (covariance_choice/='nonrobust') then
-            call zero_loglike_score(y,design,infl,offset_total,model,theta,loglik,score,valid,scores_i)
+            call zero_loglike_score(y,design,infl,offset_total,model,theta,loglik,score,valid,scores_i,inflation=fit%inflation)
             if (.not. valid .or. .not. all(ieee_is_finite(scores_i))) then
                 fit%message='Nonfinite individual likelihood scores'
                 fit%converged=.false.
                 return
             end if
-            if (model=='zinb2') scores_i(:,m)=scores_i(:,m)/fit%alpha
+            if (model/='zip') scores_i(:,m)=scores_i(:,m)/fit%alpha
             fit%score_obs=scores_i
             if (covariance_choice=='cluster') then
                 fit%cov_params=count_cluster_covariance(cov,scores_i,groups,fit%cluster_correction)
@@ -424,13 +479,13 @@ contains
             fit%pvalues=erfc(abs(fit%zvalues)/sqrt2)
         end if
         mu=exp(matmul(design,theta(q+1:q+k))+offset_total)
-        pi=logistic_array(matmul(infl,theta(1:q)))
+        pi=inflation_probability(matmul(infl,theta(1:q)),fit%inflation)
         fit%main_mean=mu
         fit%inflation_prob=pi
-        fit%fittedvalues=(1.0_dp-pi)*mu
+        fit%fittedvalues=inflation_probability(-matmul(infl,theta(1:q)),fit%inflation)*mu
         fit%resid_response=y-fit%fittedvalues
         fit%prob_zero=zero_probabilities(mu,pi,model,fit%alpha)
-        call zero_loglike_score(y,design,infl,offset_total,model,theta,loglik,score,valid)
+        call zero_loglike_score(y,design,infl,offset_total,model,theta,loglik,score,valid,inflation=fit%inflation)
         if (.not. valid) then
             fit%message='Nonfinite likelihood at fitted coefficients'
             fit%converged=.false.
@@ -449,152 +504,234 @@ contains
         fit%status=0
         fit%message='OK'
     end subroutine fit_zero_inflated
-    pure elemental real(dp) function softplus(t) result(v)
-        real(dp), intent(in) :: t !! real argument
-        v=max(t,0.0_dp)+log(1.0_dp+exp(-abs(t)))
-    end function softplus
-    pure elemental real(dp) function logistic(t) result(v)
-        real(dp), intent(in) :: t !! log-odds
-        if (t>=0.0_dp) then
-            v=1.0_dp/(1.0_dp+exp(-t))
-        else
-            v=exp(t)/(1.0_dp+exp(t))
-        end if
-    end function logistic
-    pure function logistic_array(eta) result(pi)
-        real(dp), intent(in) :: eta(:) !! log-odds vector
-        real(dp) :: pi(size(eta))      !! probability vector
-        pi=logistic(eta)
-    end function logistic_array
     pure elemental real(dp) function logaddexp(a,b) result(s)
         real(dp), intent(in) :: a !! first log weight
         real(dp), intent(in) :: b !! second log weight
-        s=max(a,b)+log(1.0_dp+exp(-abs(a-b)))
+        s=max(a,b)+log1p_safe(exp(-abs(a-b)))
     end function logaddexp
-    function zero_probabilities(mu,pi,model,alpha) result(prob)
-        real(dp), intent(in) :: mu(:)             !! main-component count mean
-        real(dp), intent(in) :: pi(:)             !! structural-zero probabilities
-        character(len=*), intent(in) :: model    !! zip or zinb2
-        real(dp), intent(in) :: alpha            !! NB2 dispersion, zero for Poisson
-        real(dp) :: prob(size(mu))               !! unconditional zero probabilities
-        integer :: i
-        if (model=='zip') then
-            prob=pi+(1.0_dp-pi)*exp(-mu)
-        else
-            do i=1,size(mu)
-                if (mu(i)<=0.0_dp) then
-                    prob(i)=1.0_dp
-                else
-                    prob(i)=pi(i)+(1.0_dp-pi(i))*exp(-softplus(log(alpha)+log(mu(i)))/alpha)
-                end if
-            end do
-        end if
+    pure function zero_probabilities(mu,pi,model,alpha) result(prob)
+        real(dp), intent(in) :: mu(:)
+        real(dp), intent(in) :: pi(:)
+        character(len=*), intent(in) :: model
+        real(dp), intent(in) :: alpha
+        real(dp) :: prob(size(mu))
+        prob=pi+(1.0_dp-pi)*exp(zi_base_logpmf(0,mu,model,alpha))
     end function zero_probabilities
-    subroutine zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,score_obs,ll_obs)
-        !! Analytic scores use posterior structural-zero probability at observed zeros.
-        !! Internal parameter order: [inflation gamma, count beta, log(alpha) if ZINB].
-        real(dp), intent(in) :: y(:)               !! counts, n
-        real(dp), intent(in) :: x(:,:)             !! count predictors (n,k)
-        real(dp), intent(in) :: z(:,:)             !! inflation predictors (n,q)
-        real(dp), intent(in) :: off(:)             !! count log-mean offsets, n
-        character(len=*), intent(in) :: model     !! zip or zinb2
-        real(dp), intent(in) :: theta(:)           !! optimization parameter vector
-        real(dp), intent(out) :: ll                !! log likelihood
-        real(dp), allocatable, intent(out) :: score(:) !! score in internal coordinates
-        logical, intent(out) :: valid              !! true for finite, admissible values
-        real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! per-observation scores, internal scale
-        real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! individual log likelihood contributions
-        real(dp) :: previous_score(size(theta)),previous_ll
-        real(dp), allocatable :: eta(:),logits(:)
-        real(dp) :: mu,pi,aa,r,logmain,logp0,logpi,log1mpi,logmix, &
-            posterior_main,posterior_struct,base_score,alpha_score,recip
-        integer :: n,k,q,i,j,iy
-        n=size(y)
-        k=size(x,2)
-        q=size(z,2)
-        allocate(score(size(theta)))
-        if (present(score_obs)) allocate(score_obs(n,size(theta)))
+
+    subroutine zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,score_obs,ll_obs,information,raw_alpha_info,inflation)
+        !! Internal coordinates [gamma,beta,log(alpha)]. Mixture derivatives
+        !! use the posterior probability of the count component for observed zeros.
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: z(:,:)
+        real(dp), intent(in) :: off(:)
+        real(dp), intent(in) :: theta(:)
+        character(len=*), intent(in) :: model
+        real(dp), intent(out) :: ll
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        real(dp), allocatable, optional, intent(out) :: score_obs(:,:)
+        real(dp), allocatable, optional, intent(out) :: ll_obs(:)
+        real(dp), optional, intent(out) :: information(:,:)
+        real(dp), optional, intent(out) :: raw_alpha_info
+        character(len=*), optional, intent(in) :: inflation
+        real(dp) :: row(size(theta)),base(size(theta)-size(z,2))
+        real(dp) :: eta(size(y)),logits(size(y))
+        real(dp) :: mu,aa,r,logmain,logpi,log1mpi,li,w,u,postvar,se,sg,h11,h12,h22,haa
+        real(dp) :: s1,s0,i1,i0,delta,gate_info
+        character(len=6) :: link
+        integer :: n,k,q,m,i,j,power,iy
+        n=size(y);k=size(x,2);q=size(z,2);m=size(theta)
+        allocate(score(m))
+        if (present(score_obs)) allocate(score_obs(n,m))
         if (present(ll_obs)) allocate(ll_obs(n))
-        score=0.0_dp
-        ll=0.0_dp
-        valid=.false.
-        logits=matmul(z,theta(1:q))
-        eta=matmul(x,theta(q+1:q+k))+off
-        if (.not. all(ieee_is_finite(logits)) .or. .not. all(ieee_is_finite(eta))) return
+        score=0.0_dp;ll=0.0_dp;valid=.false.
+        if (present(information)) information=0.0_dp
+        if (present(raw_alpha_info)) raw_alpha_info=0.0_dp
+        link='logit'
+        if (present(inflation)) then
+            if (.not.inflation_link_valid(inflation)) return
+            link=inflation
+        end if
+        logits=matmul(z,theta(1:q));eta=matmul(x,theta(q+1:q+k))+off
+        if (.not.all(ieee_is_finite(logits)) .or. .not.all(ieee_is_finite(eta))) return
         if (any(abs(eta)>30.0_dp) .or. any(abs(logits)>38.0_dp)) return
-        aa=0.0_dp
-        r=0.0_dp
-        if (model=='zinb2') then
-            if (theta(q+k+1)<-12.0_dp .or. theta(q+k+1)>5.0_dp) return
-            aa=exp(theta(q+k+1))
-            r=1.0_dp/aa
+        aa=0.0_dp;power=2
+        if (model/='zip') then
+            if (theta(m)<-12.0_dp .or. theta(m)>5.0_dp) return
+            aa=exp(theta(m))
+            if (model=='zinb1') power=1
         end if
         do i=1,n
-            if (present(score_obs)) previous_score=score
-            if (present(ll_obs)) previous_ll=ll
             mu=exp(eta(i))
-            pi=logistic(logits(i))
-            logpi=-softplus(-logits(i))
-            log1mpi=-softplus(logits(i))
-            iy=int(y(i))
+            call inflation_terms(logits(i),link,logpi,log1mpi,s1,s0,i1,i0,delta)
+            iy=int(y(i));sg=0.0_dp;h12=0.0_dp;h22=0.0_dp;haa=0.0_dp
             if (model=='zip') then
-                logp0=-mu
-                base_score=y(i)-mu
-                alpha_score=0.0_dp
+                logmain=y(i)*eta(i)-mu-log_gamma(y(i)+1.0_dp)
+                se=y(i)-mu;h11=-mu
             else
-                logp0=-r*log(1.0_dp+aa*mu)
-                base_score=(y(i)-mu)/(1.0_dp+aa*mu)
-                recip=0.0_dp
-                do j=0,iy-1
-                    recip=recip+1.0_dp/(r+real(j,dp))
-                end do
-                alpha_score=r*(log(1.0_dp+aa*mu)-recip+(y(i)-mu)/(r+mu))
+                r=mu**(2-power)/aa
+                call ordinary_nb_terms(iy,mu,r,2-power,logmain,se,sg,h11,h12,h22,haa)
             end if
+            w=1.0_dp;u=0.0_dp;li=log1mpi+logmain
             if (iy==0) then
-                logmix=logaddexp(logpi,log1mpi+logp0)
-                ll=ll+logmix
-                posterior_struct=exp(logpi-logmix)
-                posterior_main=exp(log1mpi+logp0-logmix)
-                score(1:q)=score(1:q)+(posterior_struct-pi)*z(i,:)
-                score(q+1:q+k)=score(q+1:q+k)+posterior_main*base_score*x(i,:)
-                if (model=='zinb2') score(q+k+1)=score(q+k+1)+posterior_main*alpha_score
-            else
-                if (model=='zip') then
-                    logmain=y(i)*eta(i)-mu-log_gamma(y(i)+1.0_dp)
-                else
-                    logmain=log_gamma(y(i)+r)-log_gamma(r)-log_gamma(y(i)+1.0_dp) &
-                        +y(i)*(log(aa)+eta(i))-(y(i)+r)*log(1.0_dp+aa*mu)
-                end if
-                ll=ll+log1mpi+logmain
-                score(1:q)=score(1:q)-pi*z(i,:)
-                score(q+1:q+k)=score(q+1:q+k)+base_score*x(i,:)
-                if (model=='zinb2') score(q+k+1)=score(q+k+1)+alpha_score
+                li=logaddexp(logpi,li)
+                w=exp(log1mpi+logmain-li);u=exp(logpi-li)
             end if
-            if (present(score_obs)) score_obs(i,:)=score-previous_score
-            if (present(ll_obs)) ll_obs(i)=ll-previous_ll
+            postvar=w*u
+            base(1:k)=se*x(i,:)
+            if (model/='zip') base(k+1)=sg
+            row(1:q)=(u*s1+w*s0)*z(i,:);row(q+1:m)=w*base
+            ll=ll+li;score=score+row
+            if (present(score_obs)) score_obs(i,:)=row
+            if (present(ll_obs)) ll_obs(i)=li
+            if (present(information)) then
+                gate_info=u*i1+w*i0-postvar*delta**2
+                if (link=='logit') gate_info=i1-postvar
+                do j=1,q
+                    information(1:q,j)=information(1:q,j)+gate_info*z(i,j)*z(i,:)
+                    information(q+1:m,j)=information(q+1:m,j)+postvar*delta*z(i,j)*base
+                    information(j,q+1:m)=information(j,q+1:m)+postvar*delta*z(i,j)*base
+                end do
+                do j=1,k
+                    information(q+1:q+k,q+j)=information(q+1:q+k,q+j)-w*h11*x(i,j)*x(i,:)
+                    if (model/='zip') then
+                        information(m,q+j)=information(m,q+j)-w*h12*x(i,j)
+                        information(q+j,m)=information(q+j,m)-w*h12*x(i,j)
+                    end if
+                end do
+                if (model/='zip') information(m,m)=information(m,m)-w*h22
+                do j=1,m-q
+                    information(q+1:m,q+j)=information(q+1:m,q+j)-postvar*base(j)*base
+                end do
+            end if
+            if (present(raw_alpha_info).and.model/='zip') &
+                raw_alpha_info=raw_alpha_info+(w*haa-postvar*sg*sg)/(aa*aa)
         end do
-        valid=ieee_is_finite(ll) .and. all(ieee_is_finite(score))
+        valid=ieee_is_finite(ll).and.all(ieee_is_finite(score))
+        if (present(information)) valid=valid.and.all(ieee_is_finite(information))
     end subroutine zero_loglike_score
-    subroutine optimize_zero(y,x,z,off,model,theta,maxit,tolerance,iterations,gradnorm,success)
+
+    subroutine zero_inflated_negative_binomial_p_loglike_score(y,x,z,params,ll,score,valid,p,offset,exposure, &
+            score_obs,ll_obs,information,inflation)
+        !! Raw positive alpha parameterization, full count and inflation designs.
+        !! information (if requested) is the negative observed Hessian.
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: z(:,:)
+        real(dp), intent(in) :: params(:)
+        real(dp), intent(out) :: ll
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        integer, optional, intent(in) :: p
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), allocatable, optional, intent(out) :: score_obs(:,:)
+        real(dp), allocatable, optional, intent(out) :: ll_obs(:)
+        real(dp), allocatable, optional, intent(out) :: information(:,:)
+        character(len=*), optional, intent(in) :: inflation
+        real(dp) :: off(size(y)),theta(size(params)),info(size(params),size(params)),raw_info,alpha
+        integer :: m,n,power
+        character(len=5) :: model
+        n=size(y);m=size(params);power=2;valid=.false.;ll=0.0_dp
+        if (present(p)) power=p
+        if (power/=1.and.power/=2) return
+        if (n<1.or.size(x,1)/=n.or.size(z,1)/=n.or.size(x,2)<1.or.size(z,2)<1) return
+        if (m/=size(x,2)+size(z,2)+1) return
+        if (.not.all(ieee_is_finite(y)).or..not.all(ieee_is_finite(x)).or. &
+            .not.all(ieee_is_finite(z)).or..not.all(ieee_is_finite(params))) return
+        if (any(y<0.0_dp).or.any(y/=anint(y)).or.any(y>real(shiftr(huge(0),1),dp))) return
+        alpha=params(m)
+        if (alpha<=0.0_dp) return
+        off=0.0_dp
+        if (present(offset)) then
+            if (size(offset)/=n.or..not.all(ieee_is_finite(offset))) return
+            off=offset
+        end if
+        if (present(exposure)) then
+            if (size(exposure)/=n.or..not.all(ieee_is_finite(exposure))) return
+            if (any(exposure<=0.0_dp)) return
+            off=off+log(exposure)
+        end if
+        theta=params;theta(m)=log(alpha);model=merge('zinb1','zinb2',power==1)
+        if (present(information)) then
+            call zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,score_obs,ll_obs,info,raw_info,inflation)
+            if (.not.valid) return
+            info(m,:)=info(m,:)/alpha;info(:,m)=info(:,m)/alpha;info(m,m)=raw_info
+            information=info
+        else
+            call zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,score_obs,ll_obs,inflation=inflation)
+            if (.not.valid) return
+        end if
+        score(m)=score(m)/alpha
+        if (present(score_obs)) score_obs(:,m)=score_obs(:,m)/alpha
+    end subroutine zero_inflated_negative_binomial_p_loglike_score
+
+    subroutine zero_inflated_poisson_loglike_score(y,x,z,params,ll,score,valid,offset,exposure, &
+            score_obs,ll_obs,information,inflation)
+        !! Full count and inflation designs; no automatically inserted intercept.
+        !! information (if requested) is the negative observed Hessian.
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: z(:,:)
+        real(dp), intent(in) :: params(:)
+        real(dp), intent(out) :: ll
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), allocatable, optional, intent(out) :: score_obs(:,:)
+        real(dp), allocatable, optional, intent(out) :: ll_obs(:)
+        real(dp), allocatable, optional, intent(out) :: information(:,:)
+        character(len=*), optional, intent(in) :: inflation
+        real(dp) :: off(size(y)),info(size(params),size(params))
+        integer :: m,n
+        n=size(y);m=size(params);valid=.false.;ll=0.0_dp
+        if (n<1.or.size(x,1)/=n.or.size(z,1)/=n.or.size(x,2)<1.or.size(z,2)<1) return
+        if (m/=size(x,2)+size(z,2)) return
+        if (.not.all(ieee_is_finite(y)).or..not.all(ieee_is_finite(x)).or. &
+            .not.all(ieee_is_finite(z)).or..not.all(ieee_is_finite(params))) return
+        if (any(y<0.0_dp).or.any(y/=anint(y)).or.any(y>real(shiftr(huge(0),1),dp))) return
+        off=0.0_dp
+        if (present(offset)) then
+            if (size(offset)/=n.or..not.all(ieee_is_finite(offset))) return
+            off=offset
+        end if
+        if (present(exposure)) then
+            if (size(exposure)/=n.or..not.all(ieee_is_finite(exposure))) return
+            if (any(exposure<=0.0_dp)) return
+            off=off+log(exposure)
+        end if
+        if (present(information)) then
+            call zero_loglike_score(y,x,z,off,'zip',params,ll,score,valid,score_obs,ll_obs,info,inflation=inflation)
+            if (valid) information=info
+        else
+            call zero_loglike_score(y,x,z,off,'zip',params,ll,score,valid,score_obs,ll_obs,inflation=inflation)
+        end if
+    end subroutine zero_inflated_poisson_loglike_score
+
+
+    subroutine optimize_zero(y,x,z,off,model,theta,maxit,tolerance,iterations,gradnorm,success,inflation)
         !! Unpenalized damped BFGS with backtracking Armijo steps.
         real(dp), intent(in) :: y(:)           !! counts
         real(dp), intent(in) :: x(:,:)         !! count predictors
         real(dp), intent(in) :: z(:,:)         !! inflation predictors
         real(dp), intent(in) :: off(:)         !! linear predictor offsets
-        character(len=*), intent(in) :: model !! zip or zinb2
+        character(len=*), intent(in) :: model !! zip, zinb1 or zinb2
         real(dp), intent(inout) :: theta(:)    !! initial -> final internal parameters
         integer, intent(in) :: maxit          !! maximum number of updates
         real(dp), intent(in) :: tolerance     !! score infinity norm target
         integer, intent(out) :: iterations    !! accepted updates
         real(dp), intent(out) :: gradnorm     !! final infinity norm of score
         logical, intent(out) :: success      !! converged
+        character(len=*), intent(in) :: inflation
         real(dp), allocatable :: hinv(:,:),unit(:,:),tmp(:,:),direction(:),g(:),gnew(:), &
-            trial(:),score(:),new_score(:),stepvec(:),delta(:)
+            trial(:),score(:),new_score(:),stepvec(:),delta(:),newton_cov(:,:)
         real(dp) :: ll,newll,step,derivative,ys,rho
-        integer :: m,j,it,trial_index
+        integer :: m,j,it,trial_index,info_status
         logical :: valid,trial_valid,accepted
         m=size(theta)
-        allocate(hinv(m,m),unit(m,m))
+        allocate(hinv(m,m),unit(m,m),newton_cov(m,m))
         unit=0.0_dp
         do j=1,m
             unit(j,j)=1.0_dp
@@ -602,7 +739,7 @@ contains
         hinv=unit
         success=.false.
         iterations=0
-        call zero_loglike_score(y,x,z,off,model,theta,ll,score,valid)
+        call zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,inflation=inflation)
         if (.not. valid) then
             gradnorm=huge(1.0_dp)
             return
@@ -616,18 +753,29 @@ contains
             end if
             direction=-matmul(hinv,g)
             derivative=dot_product(g,direction)
-            if (derivative>=-1.0e-13_dp*max(1.0_dp,dot_product(g,g))) then
+            if (derivative>=0.0_dp) then
                 hinv=unit
                 direction=-g
                 derivative=-dot_product(g,g)
+            end if
+            ! Near the optimum, use the analytical Hessian instead of
+            ! losing curvature in BFGS updates at machine precision.
+            if (gradnorm<0.5_dp) then
+                call zero_covariance(y,x,z,off,model,theta,newton_cov,info_status,inflation)
+                if (info_status==linalg_status_success) then
+                    direction=-matmul(newton_cov,g)
+                    derivative=dot_product(g,direction)
+                end if
             end if
             step=1.0_dp
             accepted=.false.
             do trial_index=1,55
                 trial=theta+step*direction
-                call zero_loglike_score(y,x,z,off,model,trial,newll,new_score,trial_valid)
+                call zero_loglike_score(y,x,z,off,model,trial,newll,new_score,trial_valid,inflation=inflation)
                 if (trial_valid) then
-                    if (-newll<=-ll+1.0e-4_dp*step*derivative) then
+                    if (-newll<=-ll+1.0e-4_dp*step*derivative .or. &
+                        (gradnorm<0.5_dp.and.abs(newll-ll)<=64.0_dp*epsilon(1.0_dp)*max(1.0_dp,abs(ll)).and. &
+                        maxval(abs(new_score))<0.8_dp*gradnorm)) then
                         accepted=.true.
                         exit
                     end if
@@ -635,7 +783,7 @@ contains
                 step=0.5_dp*step
             end do
             if (.not. accepted) then
-                if (gradnorm<=1.0e-5_dp) success=.true.
+                if (gradnorm<=tolerance) success=.true.
                 return
             end if
             gnew=-new_score
@@ -654,7 +802,7 @@ contains
             g=gnew
             iterations=it
             if (maxval(abs(stepvec))<=2.0e-11_dp*(1.0_dp+maxval(abs(theta))) .and. &
-                maxval(abs(g))<=1.0e-5_dp) then
+                maxval(abs(g))<=tolerance) then
                 success=.true.
                 gradnorm=maxval(abs(g))
                 return
@@ -663,35 +811,26 @@ contains
         gradnorm=maxval(abs(g))
         if (gradnorm<=tolerance) success=.true.
     end subroutine optimize_zero
-    subroutine zero_covariance(y,x,z,off,model,theta,cov,status)
-        !! Invert central-difference observed information in internal coordinates.
+    subroutine zero_covariance(y,x,z,off,model,theta,cov,status,inflation)
+        !! Invert analytical observed information in internal coordinates.
         real(dp), intent(in) :: y(:)           !! count vector
         real(dp), intent(in) :: x(:,:)         !! count predictors
         real(dp), intent(in) :: z(:,:)         !! inflation predictors
         real(dp), intent(in) :: off(:)         !! count offsets
-        character(len=*), intent(in) :: model !! zip or zinb2
+        character(len=*), intent(in) :: model !! zip, zinb1 or zinb2
         real(dp), intent(in) :: theta(:)       !! fitted coefficients in internal coordinates
         real(dp), intent(out) :: cov(:,:)      !! inverse observed Hessian
         integer, intent(out) :: status        !! nonzero on failed Hessian inversion
-        real(dp), allocatable :: plus(:),minus(:),sp(:),sm(:),hessian(:,:), &
-            lower(:,:),e(:),intermediate(:),solution(:)
-        real(dp) :: h,logp,logm
+        character(len=*), intent(in) :: inflation
+        real(dp), allocatable :: score(:),hessian(:,:),lower(:,:),e(:),intermediate(:),solution(:)
+        real(dp) :: ll
         integer :: m,i,j
-        logical :: validp,validm
+        logical :: valid
         m=size(theta)
-        allocate(plus(m),minus(m),hessian(m,m),lower(m,m),e(m),intermediate(m),solution(m))
+        allocate(hessian(m,m),lower(m,m),e(m),intermediate(m),solution(m))
         status=-1
-        do j=1,m
-            h=1.0e-5_dp*max(1.0_dp,abs(theta(j)))
-            plus=theta
-            minus=theta
-            plus(j)=plus(j)+h
-            minus(j)=minus(j)-h
-            call zero_loglike_score(y,x,z,off,model,plus,logp,sp,validp)
-            call zero_loglike_score(y,x,z,off,model,minus,logm,sm,validm)
-            if (.not. validp .or. .not. validm) return
-            hessian(:,j)=-(sp-sm)/(2.0_dp*h)
-        end do
+        call zero_loglike_score(y,x,z,off,model,theta,ll,score,valid,information=hessian,inflation=inflation)
+        if (.not.valid) return
         hessian=0.5_dp*(hessian+transpose(hessian))
         call cholesky_lower(hessian,lower,status)
         if (status/=linalg_status_success) return
@@ -711,7 +850,7 @@ contains
         end do
         cov=0.5_dp*(cov+transpose(cov))
     end subroutine zero_covariance
-    subroutine predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
+    subroutine predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
         class(zero_inflated_results), intent(in) :: self !! successful fit
         real(dp), intent(in) :: new_exog(:,:)         !! count predictors (nnew,k) or slopes when intercept added
         real(dp), optional, intent(in) :: new_exog_infl(:,:) !! inflation predictors (nnew,q)
@@ -719,6 +858,7 @@ contains
         real(dp), optional, intent(in) :: exposure(:) !! new positive exposure, length nnew
         real(dp), allocatable, intent(out) :: mu(:)   !! underlying mean
         real(dp), allocatable, intent(out) :: pi(:)   !! structural-zero probability
+        real(dp), allocatable, optional, intent(out) :: gate_eta(:)
         real(dp), allocatable :: eta(:),logits(:)
         integer :: n,k,q
         if (self%status/=0) error stop 'zero-inflated prediction: model was not successfully fitted'
@@ -756,7 +896,8 @@ contains
         if (.not. all(ieee_is_finite(eta)) .or. .not. all(ieee_is_finite(logits))) &
             error stop 'zero-inflated prediction: nonfinite predictors'
         mu=exp(eta)
-        pi=logistic_array(logits)
+        pi=inflation_probability(logits,self%inflation)
+        if (present(gate_eta)) gate_eta=logits
     end subroutine predict_components
     function zero_inflated_predict(self,new_exog,new_exog_infl,offset,exposure) result(pred)
         !! Predict unconditional response mean, not the underlying count-component mean.
@@ -766,12 +907,12 @@ contains
         real(dp), optional, intent(in) :: offset(:)   !! linear count offset
         real(dp), optional, intent(in) :: exposure(:) !! positive exposures
         real(dp), allocatable :: pred(:)             !! expected overall counts
-        real(dp), allocatable :: mu(:),pi(:)
-        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
-        pred=(1.0_dp-pi)*mu
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:)
+        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
+        pred=inflation_probability(-gate_eta,self%inflation)*mu
     end function zero_inflated_predict
     function zero_inflated_predict_main(self,new_exog,new_exog_infl,offset,exposure) result(pred)
-        !! Underlying Poisson/NB2 mean, ignoring structural-zero mixture.
+        !! Underlying Poisson/NB-P mean, ignoring structural-zero mixture.
         class(zero_inflated_results), intent(in) :: self !! fitted model
         real(dp), intent(in) :: new_exog(:,:)         !! count design
         real(dp), optional, intent(in) :: new_exog_infl(:,:) !! inflation design
@@ -805,24 +946,25 @@ contains
         pred=zero_probabilities(mu,pi,self%model,self%alpha)
     end function zero_inflated_predict_prob_zero
     function zero_inflated_variance(self,new_exog,new_exog_infl,offset,exposure) result(pred_var)
-        !! Var(Y)=(1-pi)*(mu+(alpha+pi)*mu**2), with alpha=0 for ZIP.
+        !! Var(Y)=(1-pi)*(mu+alpha*mu**p+pi*mu**2), alpha=0 for ZIP.
         class(zero_inflated_results), intent(in) :: self !! fitted model
         real(dp), intent(in) :: new_exog(:,:)         !! count design
         real(dp), optional, intent(in) :: new_exog_infl(:,:) !! inflation design
         real(dp), optional, intent(in) :: offset(:)   !! count offset
         real(dp), optional, intent(in) :: exposure(:) !! positive exposure
         real(dp), allocatable :: pred_var(:)         !! unconditional variance
-        real(dp), allocatable :: mu(:),pi(:)
-        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
-        pred_var=(1.0_dp-pi)*(mu+(self%alpha+pi)*mu**2)
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:)
+        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
+        pred_var=inflation_probability(-gate_eta,self%inflation)*(mu+pi*mu**2+self%alpha*mu**merge(1,2,self%model=='zinb1'))
     end function zero_inflated_variance
     pure elemental real(dp) function zi_base_logpmf(count,mu,model,alpha) result(logp)
-        !! Log of the underlying Poisson/NB2 probability, without structural zeros.
+        !! Log of the underlying Poisson/NB-P probability, without structural zeros.
         integer, intent(in) :: count             !! nonnegative integer count
         real(dp), intent(in) :: mu              !! count-component conditional mean
-        character(len=*), intent(in) :: model   !! 'zip' or 'zinb2'
-        real(dp), intent(in) :: alpha           !! NB2 dispersion, positive for zinb2
-        real(dp) :: r,lmu,lscale
+        character(len=*), intent(in) :: model   !! 'zip', 'zinb1' or 'zinb2'
+        real(dp), intent(in) :: alpha           !! NB-P dispersion, positive for ZINB
+        real(dp) :: r,se,sg,h11,h12,h22,haa
+        integer :: power
         logp=ieee_value(0.0_dp,ieee_negative_inf)
         if (count<0) return
         if (mu<=0.0_dp) then
@@ -833,25 +975,29 @@ contains
             logp=-mu-log_gamma(real(count,dp)+1.0_dp)
             if (count>0) logp=logp+real(count,dp)*log(mu)
         else
-            r=1.0_dp/alpha
-            lmu=log(mu)
-            lscale=softplus(log(alpha)+lmu)  ! log(1+alpha*mu), no product overflow
-            logp=log_gamma(real(count,dp)+r)-log_gamma(r) &
-                -log_gamma(real(count,dp)+1.0_dp)-r*lscale
-            if (count>0) logp=logp+real(count,dp)*(log(alpha)+lmu-lscale)
+            power=merge(1,2,model=='zinb1')
+            r=mu**(2-power)/alpha
+            call ordinary_nb_terms(count,mu,r,2-power,logp,se,sg,h11,h12,h22,haa)
         end if
     end function zi_base_logpmf
-    pure elemental real(dp) function zi_logpmf_single(count,mu,pi,model,alpha) result(logp)
+    pure elemental real(dp) function zi_logpmf_single(count,mu,pi,model,alpha,log_count_prob) result(logp)
         !! Stable log unconditional probability for one count.
         integer, intent(in) :: count           !! integer count, negative gives -infinity
         real(dp), intent(in) :: mu            !! count-component mean
         real(dp), intent(in) :: pi            !! structural-zero probability
-        character(len=*), intent(in) :: model !! zip or zinb2
-        real(dp), intent(in) :: alpha         !! NB2 dispersion (zero for ZIP)
+        character(len=*), intent(in) :: model !! zip, zinb1 or zinb2
+        real(dp), intent(in) :: alpha         !! NB-P dispersion (zero for ZIP)
+        real(dp), optional, intent(in) :: log_count_prob
         real(dp) :: base
         base=zi_base_logpmf(count,mu,model,alpha)
         if (count<0) then
             logp=ieee_value(0.0_dp,ieee_negative_inf)
+        else if (present(log_count_prob)) then
+            if (count>0 .or. pi<=0.0_dp) then
+                logp=log_count_prob+base
+            else
+                logp=logaddexp(log(pi),log_count_prob+base)
+            end if
         else if (count==0) then
             if (pi<=0.0_dp) then
                 logp=base
@@ -871,9 +1017,9 @@ contains
         integer, intent(in) :: count           !! inclusive upper count; negative -> 0
         real(dp), intent(in) :: mu            !! conditional count-component mean
         real(dp), intent(in) :: pi            !! probability of structural zero
-        character(len=*), intent(in) :: model !! zip or zinb2
-        real(dp), intent(in) :: alpha         !! NB2 dispersion
-        real(dp) :: maincdf,beta_p
+        character(len=*), intent(in) :: model !! zip, zinb1 or zinb2
+        real(dp), intent(in) :: alpha         !! NB-P dispersion
+        real(dp) :: maincdf,beta_p,r
         p=0.0_dp
         if (count<0) return
         if (mu<=0.0_dp) then
@@ -885,8 +1031,9 @@ contains
             maincdf=gammaincc(real(count,dp)+1.0_dp,mu)
         else
             ! I_p(r,k+1) = Pr(NB(r,p) <= k), p = 1/(1+alpha*mu).
-            beta_p=exp(-softplus(log(alpha)+log(mu)))
-            maincdf=betainc(1.0_dp/alpha,real(count,dp)+1.0_dp,beta_p)
+            r=mu**merge(1,0,model=='zinb1')/alpha
+            beta_p=exp(-log1p_safe(mu/r))
+            maincdf=betainc(r,real(count,dp)+1.0_dp,beta_p)
         end if
         p=max(0.0_dp,min(1.0_dp,pi+(1.0_dp-pi)*maincdf))
     end function zi_cdf_single
@@ -899,14 +1046,14 @@ contains
         real(dp), optional, intent(in) :: offset(:)      !! new count offset
         real(dp), optional, intent(in) :: exposure(:)    !! positive new count exposure
         real(dp), allocatable :: p(:,:)                 !! (nnew,max_count+1) probabilities
-        real(dp), allocatable :: mu(:),pi(:)
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:)
         integer :: j,i
         if (max_count<0 .or. max_count==huge(0)) error stop 'predict_prob: max_count out of range'
-        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
+        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
         allocate(p(size(mu),max_count+1))
         do j=0,max_count
             do i=1,size(mu)
-                p(i,j+1)=exp(zi_logpmf_single(j,mu(i),pi(i),self%model,self%alpha))
+                p(i,j+1)=exp(zi_logpmf_single(j,mu(i),pi(i),self%model,self%alpha,inflation_logcdf(-gate_eta(i),self%inflation)))
             end do
         end do
     end function zero_inflated_predict_prob
@@ -919,13 +1066,13 @@ contains
         real(dp), optional, intent(in) :: offset(:)     !! linear offset
         real(dp), optional, intent(in) :: exposure(:)   !! positive exposure
         real(dp), allocatable :: logp(:)                !! unconditional log probabilities
-        real(dp), allocatable :: mu(:),pi(:)
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:)
         integer :: i
         if (size(counts)/=size(new_exog,1)) error stop 'logpmf: count size does not match design rows'
-        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
+        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
         allocate(logp(size(counts)))
         do i=1,size(counts)
-            logp(i)=zi_logpmf_single(counts(i),mu(i),pi(i),self%model,self%alpha)
+            logp(i)=zi_logpmf_single(counts(i),mu(i),pi(i),self%model,self%alpha,inflation_logcdf(-gate_eta(i),self%inflation))
         end do
     end function zero_inflated_logpmf
     function zero_inflated_pmf(self,counts,new_exog,new_exog_infl,offset,exposure) result(p)
@@ -968,7 +1115,7 @@ contains
         real(dp), optional, intent(in) :: offset(:)     !! new count offset
         real(dp), optional, intent(in) :: exposure(:)   !! new positive exposure
         type(zero_inflated_diagnostics) :: d            !! per-row and aggregate diagnostics
-        real(dp), allocatable :: mu(:),pi(:),mean(:),v(:)
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:),mean(:),v(:),main_prob(:)
         real(dp) :: pv,low,up,pit,zero_var
         integer :: n,i,k
         n=size(y)
@@ -981,7 +1128,7 @@ contains
             d%message='Need finite nonempty observed counts'
             return
         end if
-        if (any(y<0.0_dp) .or. any(y/=anint(y)) .or. any(y>real(huge(0)/2,dp))) then
+        if (any(y<0.0_dp) .or. any(y/=anint(y)) .or. any(y>real(shiftr(huge(0),1),dp))) then
             d%message='Observed responses must be nonnegative integer-valued counts'
             return
         end if
@@ -1004,7 +1151,7 @@ contains
                 d%message='Number of rows in new_exog does not match y'
                 return
             end if
-            call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
+            call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
         else
             if (present(new_exog_infl) .or. present(offset) .or. present(exposure)) then
                 d%message='new_exog required if supplying inflation design, offset, or exposure'
@@ -1020,12 +1167,15 @@ contains
             end if
             mu=self%main_mean
             pi=self%inflation_prob
+            if (allocated(self%bootstrap_gate)) gate_eta=matmul(self%bootstrap_gate,self%params(:self%n_infl))
         end if
         allocate(d%pearson_resid(n),d%logpmf(n),d%prob_zero(n), &
             d%pit_lower(n),d%pit_upper(n))
         if (present(uniforms)) allocate(d%quantile_resid(n))
-        mean=(1.0_dp-pi)*mu
-        v=(1.0_dp-pi)*(mu+(self%alpha+pi)*mu**2)
+        main_prob=1.0_dp-pi
+        if (allocated(gate_eta)) main_prob=inflation_probability(-gate_eta,self%inflation)
+        mean=main_prob*mu
+        v=main_prob*(mu+pi*mu**2+self%alpha*mu**merge(1,2,self%model=='zinb1'))
         if (.not. all(ieee_is_finite(v)) .or. any(v<=0.0_dp)) then
             d%message='Nonpositive or nonfinite conditional variance'
             return
@@ -1034,7 +1184,12 @@ contains
         d%prob_zero=zero_probabilities(mu,pi,self%model,self%alpha)
         do i=1,n
             k=int(y(i))
-            d%logpmf(i)=zi_logpmf_single(k,mu(i),pi(i),self%model,self%alpha)
+            if (allocated(gate_eta)) then
+                d%logpmf(i)=zi_logpmf_single(k,mu(i),pi(i),self%model,self%alpha, &
+                    inflation_logcdf(-gate_eta(i),self%inflation))
+            else
+                d%logpmf(i)=zi_logpmf_single(k,mu(i),pi(i),self%model,self%alpha)
+            end if
             low=zi_cdf_single(k-1,mu(i),pi(i),self%model,self%alpha)
             pv=exp(d%logpmf(i))
             up=zi_cdf_single(k,mu(i),pi(i),self%model,self%alpha)
@@ -1112,13 +1267,13 @@ contains
             pj=self%params(j)
             h=1.0e-5_dp*max(1.0_dp,abs(pj))
             ! Reported dispersion parameters are positive, not their internal logs.
-            if (self%model=='zinb2' .and. j==m) h=min(h,0.4_dp*pj)
+            if (self%model/='zip' .and. j==m) h=min(h,0.4_dp*pj)
             pert=self
             pert%params(j)=pj+h
-            if (self%model=='zinb2' .and. j==m) pert%alpha=pert%params(j)
+            if (self%model/='zip' .and. j==m) pert%alpha=pert%params(j)
             plus=zero_inflated_marginal_point(pert,new_exog,new_exog_infl,offset,exposure)
             pert%params(j)=pj-h
-            if (self%model=='zinb2' .and. j==m) pert%alpha=pert%params(j)
+            if (self%model/='zip' .and. j==m) pert%alpha=pert%params(j)
             minus=zero_inflated_marginal_point(pert,new_exog,new_exog_infl,offset,exposure)
             jc(:,:,j)=(plus%dmean_dx_count-minus%dmean_dx_count)/(2.0_dp*h)
             jg(:,:,j)=(plus%dmean_dx_gate-minus%dmean_dx_gate)/(2.0_dp*h)
@@ -1135,17 +1290,17 @@ contains
         real(dp), optional, intent(in) :: offset(:)    !! new count offset
         real(dp), optional, intent(in) :: exposure(:)  !! positive exposure
         type(count_marginal_effects) :: eff             !! pointwise and average partial effects
-        real(dp), allocatable :: mu(:),pi(:)
+        real(dp), allocatable :: mu(:),pi(:),gate_eta(:)
         integer :: i,k,q,n
-        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi)
+        call predict_components(self,new_exog,new_exog_infl,offset,exposure,mu,pi,gate_eta)
         n=size(mu)
         if (n==0) error stop 'marginal_effects: at least one row required'
         k=self%n_exog
         q=self%n_infl
         allocate(eff%dmean_dx_count(n,k),eff%dmean_dx_gate(n,q))
-        eff%mean=(1.0_dp-pi)*mu
+        eff%mean=inflation_probability(-gate_eta,self%inflation)*mu
         eff%dmean_deta_count=eff%mean
-        eff%dmean_deta_gate=-mu*pi*(1.0_dp-pi)
+        eff%dmean_deta_gate=-mu*inflation_derivative(gate_eta,self%inflation)
         do i=1,k
             eff%dmean_dx_count(:,i)=eff%dmean_deta_count*self%params(q+i)
         end do
@@ -1227,18 +1382,19 @@ contains
             boot%message='restricted_wild_bootstrap: nonfinite null_value'
             return
         end if
-        log_dispersion=self%model=='zinb2' .and. parameter_index==p
+        log_dispersion=self%model/='zip' .and. parameter_index==p
         if (log_dispersion) then
             if (target<=0.0_dp) then
-                boot%message='restricted_wild_bootstrap: NB2 alpha null must be positive'
+                boot%message='restricted_wild_bootstrap: NB-P alpha null must be positive'
                 return
             end if
             target=log(target)
         end if
         initial=self%params
-        if (self%model=='zinb2') initial(p)=log(self%alpha)
+        if (self%model/='zip') initial(p)=log(self%alpha)
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1255,7 +1411,7 @@ contains
                 max_iter=max_iter,tol=tol,statistic=statistic,observed_se=self%bse(parameter_index))
         end if
         if (allocated(boot%restricted_params)) then
-            if (self%model=='zinb2' .and. parameter_index/=p) &
+            if (self%model/='zip' .and. parameter_index/=p) &
                 boot%restricted_params(p)=exp(boot%restricted_params(p))
         end if
     contains
@@ -1267,7 +1423,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! n by p analytic scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! observation log likelihoods
             call zero_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs,inflation=self%inflation)
         end subroutine likelihood
     end function zero_inflated_restricted_wild_bootstrap
     function zero_inflated_restricted_wild_confidence_set(self,parameter_index,null_grid, &
@@ -1306,11 +1462,12 @@ contains
             ci%message='restricted_wild_confidence_set: parameter index out of range'
             return
         end if
-        log_dispersion=self%model=='zinb2' .and. parameter_index==p
+        log_dispersion=self%model/='zip' .and. parameter_index==p
         initial=self%params
-        if (self%model=='zinb2') initial(p)=log(self%alpha)
+        if (self%model/='zip') initial(p)=log(self%alpha)
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1336,7 +1493,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! individual scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! log likelihood per row
             call zero_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs,inflation=self%inflation)
         end subroutine likelihood
     end function zero_inflated_restricted_wild_confidence_set
 
@@ -1375,7 +1532,7 @@ contains
             boot%message='parametric_lr_bootstrap: null must be finite'
             return
         end if
-        log_dispersion=self%model=='zinb2' .and. parameter_index==p
+        log_dispersion=self%model/='zip' .and. parameter_index==p
         if (log_dispersion) then
             if (target<=0.0_dp) then
                 boot%message='parametric_lr_bootstrap: dispersion null must be positive'
@@ -1384,14 +1541,15 @@ contains
             target=log(target)
         end if
         initial=self%params
-        if (self%model=='zinb2') initial(p)=log(self%alpha)
+        if (self%model/='zip') initial(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             boot%message='Checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1409,7 +1567,7 @@ contains
                 max_iter=max_iter,tol=tol)
         end if
         if (allocated(boot%restricted_params)) then
-            if (self%model=='zinb2' .and. parameter_index/=p) &
+            if (self%model/='zip' .and. parameter_index/=p) &
                 boot%restricted_params(p)=exp(boot%restricted_params(p))
         end if
     contains
@@ -1420,7 +1578,7 @@ contains
             real(dp), allocatable, intent(out) :: score(:) !! analytic total score
             logical, intent(out) :: valid              !! finite objective and gradient
             call zero_loglike_score(y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,inflation=self%inflation)
         end subroutine likelihood
         subroutine simulate(theta,rng,y,valid)
             real(dp), intent(in) :: theta(:)           !! null parameters, internal scale
@@ -1428,7 +1586,7 @@ contains
             real(dp), allocatable, intent(out) :: y(:) !! synthetic count observations
             logical, intent(out) :: valid              !! true if simulation succeeded
             call count_simulate_model(theta,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,.false.,rng,y,valid)
+                self%bootstrap_offset,self%model,.false.,rng,y,valid,inflation=self%inflation)
         end subroutine simulate
     end function zero_inflated_parametric_lr_bootstrap
 
@@ -1471,15 +1629,16 @@ contains
             ci%message='parametric_lr_confidence_set: parameter index out of range'
             return
         end if
-        log_dispersion=self%model=='zinb2' .and. parameter_index==p
+        log_dispersion=self%model/='zip' .and. parameter_index==p
         initial=self%params
-        if (self%model=='zinb2') initial(p)=log(self%alpha)
+        if (self%model/='zip') initial(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. present(resume_checkpoint)) then
             ci%message='CI checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1508,7 +1667,7 @@ contains
             real(dp), allocatable, intent(out) :: score(:) !! analytic score vector
             logical, intent(out) :: valid                !! finite objective and gradient
             call zero_loglike_score(y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,inflation=self%inflation)
         end subroutine likelihood
         subroutine simulate(theta,rng,y,valid)
             real(dp), intent(in) :: theta(:)             !! null model parameters
@@ -1516,7 +1675,7 @@ contains
             real(dp), allocatable, intent(out) :: y(:)   !! simulated integer count responses
             logical, intent(out) :: valid                !! success flag
             call count_simulate_model(theta,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,.false.,rng,y,valid)
+                self%bootstrap_offset,self%model,.false.,rng,y,valid,inflation=self%inflation)
         end subroutine simulate
     end function zero_inflated_parametric_lr_confidence_set
     function zero_inflated_joint_wald_test(self,restriction,target) result(test)
@@ -1565,21 +1724,22 @@ contains
             test%message='Joint wild bootstrap: wrong number of restriction columns'
             return
         end if
-        if (self%model=='zinb2') then
+        if (self%model/='zip') then
             if (any(abs(restriction(:,p))>1.0e-14_dp)) then
-                test%message='Joint wild bootstrap: restrictions on NB2 alpha are not supported'
+                test%message='Joint wild bootstrap: restrictions on NB-P alpha are not supported'
                 return
             end if
         end if
         start=self%params
-        if (self%model=='zinb2') start(p)=log(self%alpha)
+        if (self%model/='zip') start(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             test%message='Joint bootstrap checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1594,7 +1754,7 @@ contains
             statistic=statistic)
         end if
         if (allocated(test%restricted_params)) then
-            if (self%model=='zinb2') test%restricted_params(p)=exp(test%restricted_params(p))
+            if (self%model/='zip') test%restricted_params(p)=exp(test%restricted_params(p))
         end if
     contains
         subroutine likelihood(theta,ll,score,valid,score_obs,ll_obs)
@@ -1605,7 +1765,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! n by p scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:)      !! n log likelihoods
             call zero_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs,inflation=self%inflation)
         end subroutine likelihood
     end function zero_inflated_joint_restricted_wild_bootstrap
 
@@ -1647,21 +1807,22 @@ contains
             region%message='Joint confidence region: wrong number of contrast columns'
             return
         end if
-        if (self%model=='zinb2') then
+        if (self%model/='zip') then
             if (any(abs(restriction(:,p))>1.0e-14_dp)) then
-                region%message='Joint confidence region: NB2 dispersion restriction not supported'
+                region%message='Joint confidence region: NB-P dispersion restriction not supported'
                 return
             end if
         end if
         start=self%params
-        if (self%model=='zinb2') start(p)=log(self%alpha)
+        if (self%model/='zip') start(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             region%message='Joint region checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(2,1,self%model=='zinb2'),dp), &
+            cache_context=[real(merge(7,merge(2,1,self%model=='zinb2'),self%model=='zinb1')+ &
+                merge(20,0,self%inflation=='probit'),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1690,7 +1851,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! per-row scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:)      !! per-row likelihood
             call zero_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,theta,ll,score,valid,score_obs,ll_obs,inflation=self%inflation)
         end subroutine likelihood
     end function zero_inflated_joint_wild_confidence_region
 end module statsmodels_zero_inflated

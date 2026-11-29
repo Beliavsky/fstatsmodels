@@ -4,7 +4,7 @@ These notes preserve the previous README as a record of development. The
 numbered labels identify local ZIP archive snapshots used during development;
 they are not published GitHub releases or downloads. You do not need those
 archives to build or use this repository. References to numbered files under
-`docs/` and `tools/` use the same historical naming scheme; some supporting
+docs/ and 	ools/ use the same historical naming scheme; some supporting
 files mentioned here have not been published in this repository.
 
 Build instructions, verification results, limitations and plans below describe
@@ -13,358 +13,734 @@ setup and usage, see the [README](README.md).
 
 ---
 
+## v0.323.0: Fractional integration and ARFIMA
+
+Added FFT-based fractional differencing/integration, zero-prehistory ARFIMA
+simulation and forecasting, exact ARFIMA(0,d,0) covariances, spectral densities,
+GPH, local Whittle and conditional parametric Whittle estimation.
+See `docs/CONTINUATION_0.323.0.md`.
+
+## v0.322.0: Nonparametric blocked-design tests
+
+Added tie-corrected Friedman, Iman–Davenport, Kendall concordance, Quade,
+Skillings–Mack with disconnected-block covariance handling, and exact paired
+sign tests and adjusted rank comparisons. See `docs/CONTINUATION_0.322.0.md`.
+
+## v0.321.0: Rank-based multiple comparisons
+
+Added tie-corrected Kruskal–Wallis, Dunn, Conover and Nemenyi tests,
+efficient pooled ranking, adjusted p-values, stable normal-range tail
+probabilities and compact group labels. See `docs/CONTINUATION_0.321.0.md`.
+
+## v0.320.0: Additive regression and local-scoring GAM
+
+Added `additive_model_fit` and `gam_backfit_fit` using weighted smoothing
+splines, fixed component penalties, centered components, Gaussian, binomial
+and Poisson families, damped local scoring, predictions and partial residuals.
+See `docs/CONTINUATION_0.320.0.md`.
+
+## v0.319.0: Natural cubic smoothing splines
+
+Added `smoothing_spline_fit`, a weighted natural cubic spline with
+pentadiagonal Cholesky, selected-inverse trace calculations, GCV or target
+effective degrees of freedom, interpolation and linear extrapolation,
+and pointwise variance. See `docs/CONTINUATION_0.319.0.md`.
+
+## v0.318.0: Polynomial and kernel smoothers
+
+Added weighted global and local polynomial regression, Chebyshev/SVD
+solvers, custom kernels, pointwise inference and leave-one-out bandwidth
+selection. See `docs/CONTINUATION_0.318.0.md`.
+
+## v0.317.0: Continuous random-coefficient mixed logit
+
+Added simulated maximum likelihood, correlated normal and signed lognormal
+coefficients, common Halton draws, shared individual random coefficients,
+analytic scores and posterior predictions. See `docs/CONTINUATION_0.317.0.md`.
+
+## v0.316.0: Finite-mixture and panel latent-class logit
+
+Added EM fitting of class-specific alternative utilities, shared individual
+class membership, availability masks, seeded multistart selection, posterior
+probabilities and AIC/BIC. See `docs/CONTINUATION_0.316.0.md`.
+
+## v0.315.0: Two-level nested logit
+
+Added a complete two-level random-utility-consistent nested logit estimator,
+with constrained inclusive-value parameters, stable likelihood, analytic
+scores, conditional covariance and utility derivatives. See
+`docs/CONTINUATION_0.315.0.md`.
+
+## v0.314.0: Subset-based multiple comparisons
+
+Added cached ordered-interval and all-subsets step-down traversal,
+Tukey and Newman–Keuls range comparisons, partition utilities and
+compact nonrejection group labels. See `docs/CONTINUATION_0.314.0.md`.
+
+## v0.313.0: Exact runs distributions and tests
+
+Added conditional total runs, maximal Bernoulli success-run counts, longest-run
+probabilities and exact one- and two-sided Wald–Wolfowitz tests, using positive
+log-domain recurrences. See `docs/CONTINUATION_0.313.0.md`.
+
+## v0.312.0: Simultaneous maximum-t inference
+
+Added normal and common-scale Student-t simultaneous tests, adjusted
+p-values and confidence intervals for arbitrary linear contrasts.
+Singular correlation matrices are handled by rank-revealing factorization.
+See `docs/CONTINUATION_0.312.0.md`.
+
+## v0.311.0: Categorical contrasts and factorial designs
+
+Added all-pairs and reference contrasts, crossed and nested indicator matrices,
+group means, full-rank design transforms, and complete two-factor regression
+with marginal and interaction inference. See `docs/CONTINUATION_0.311.0.md`.
+
+## v0.310.0: Empirical plotting positions and histogram distributions
+
+Added named and custom plotting-position formulas, weighted ranks,
+interpolated quantiles and percentile ranks, normal scores and histogram
+probability distributions with automatic binning. See
+`docs/CONTINUATION_0.310.0.md`.
+
+## v0.309.0: ARMA frequency-domain algorithms
+
+Added radix-2 spectral analysis, adaptive inverse-FFT theoretical autocovariances,
+and causal or circular ARMA filtering and simulation. See
+`docs/CONTINUATION_0.309.0.md`.
+
+## v0.308.0: Conditional vector ARMA recursions
+
+Added direct VAR/VARMA filters, simulation from supplied innovations,
+conditional forecasts and covariances, impulse responses, legacy coefficient
+ordering and matrix polynomial algebra. See `docs/CONTINUATION_0.308.0.md`.
+
+## v0.307.0: Moving statistics
+
+Added incremental moving means, raw moments, stable variances and order
+statistics with endpoint replication, arbitrary positive window sizes,
+and column-wise processing. See `docs/CONTINUATION_0.307.0.md`.
+
+## v0.306.0: Finite multivariate Gaussian mixtures
+
+Added EM with full, diagonal, tied and spherical covariances, seeded multiple
+starts, AIC/BIC component-count selection, prediction and simulation.
+See `docs/CONTINUATION_0.306.0.md`.
+
+## v0.305.0: Multivariate elliptical maximum likelihood fitting
+
+Added weighted Gaussian MLE, Student-t EM/ECME, constrained degrees-of-freedom
+estimation, diagonal shape regularization and latent precision diagnostics.
+See `docs/CONTINUATION_0.305.0.md`.
+
+## v0.304.0: Multivariate elliptical distributions
+
+Added a unified multivariate normal and Student-t interface, conditional and
+marginal laws, affine transformations, stable density evaluation and moments.
+See `docs/CONTINUATION_0.304.0.md`.
+
+## v0.303.0: Kernel regression significance tests
+
+Added continuous derivatives, categorical contrasts, joint hypotheses, cached
+fixed-design smoothers and bootstrap calibration.
+See `docs/CONTINUATION_0.303.0.md`.
+
+## v0.302.0: Kernel functional-form specification tests
+
+Added mixed product-kernel residual statistics, bandwidth selection, null-model
+callbacks and refitted Mammen wild bootstrap. See `docs/CONTINUATION_0.302.0.md`.
+
+## v0.301.0: Semiparametric regression
+
+Added partially linear and single-index regression, profiled leave-one-out
+selection, identified index directions, prediction and marginal effects.
+See `docs/CONTINUATION_0.301.0.md`.
+
+## v0.300.0: Continuous-distribution goodness-of-fit tests
+
+Added EDF goodness-of-fit statistics for specified continuous null laws, exact
+one-sided KS probabilities, asymptotic and uniform Monte Carlo calibration,
+vector/matrix Anderson–Darling statistics, and refitted parametric bootstrap.
+See `docs/CONTINUATION_0.300.0.md`.
+
+## v0.299.0: Mixture and clipped distributions
+
+Added finite continuous mixtures, discrete-mixing PMF callbacks with retained-mass
+checks, and clipped distributions with separate density and point-mass methods.
+See `docs/CONTINUATION_0.299.0.md`.
+
+## v0.298.0: Multivariate probability grids
+
+Added arbitrary-dimensional grids and bivariate wrappers with cached CDF
+differences, direct rectangle callbacks and numerical diagnostics. See
+`docs/CONTINUATION_0.298.0.md`.
+
+## v0.297.0: Continuous dependence and divergence measures
+
+Added full-covariance Gaussian KDE, paired mutual information, two-sample
+KL divergence, and histogram mutual information with bandwidth and bin
+selection. See `docs/CONTINUATION_0.297.0.md`.
+
+## v0.296.0: Order-statistic distributions
+
+Generalized the statsmodels sandbox maximum distribution to arbitrary ranks,
+with stable beta-transformed log tails and densities, quantile inversion and
+random variate generation. See `docs/CONTINUATION_0.296.0.md`.
+
+## v0.295.0: Generalized Pareto and peaks-over-threshold modeling
+
+Added stable GPD probability functions, quantiles, likelihood fitting and
+conditional tail-risk diagnostics with conventional and legacy shape signs.
+See `docs/CONTINUATION_0.295.0.md`.
+
+## v0.294.0: Kou double-exponential jump diffusion
+
+Added asymmetric jump simulation, signed-Erlang/normal transition probabilities,
+log tails, analytic moments, and bounded conditional likelihood estimation.
+See `docs/CONTINUATION_0.294.0.md`.
+
+## v0.293.0: CIR and Heston stochastic volatility
+
+Added noncentral chi-square probabilities, exact CIR transitions and maximum
+likelihood, Heston characteristic functions and positive variance simulation,
+and integrated CIR stochastic clocks. See `docs/CONTINUATION_0.293.0.md`.
+
+## v0.292.0: Stochastic-clock Lévy processes
+
+Added variance-gamma, inverse Gaussian and normal inverse Gaussian
+transition densities, characteristic functions, exact simulation and
+conditional maximum likelihood. See `docs/CONTINUATION_0.292.0.md`.
+
+## v0.291.0: Compound Poisson and Merton jump-diffusion models
+
+Added exact compound Poisson simulation with user-defined jump laws,
+Merton transition distributions and bounded conditional likelihood fitting.
+See `docs/CONTINUATION_0.291.0.md`.
+
+## v0.290.0: Continuous-time diffusion models
+
+Added exact transitions, simulation and conditional likelihood fitting for
+Brownian, Ornstein-Uhlenbeck and Schwartz processes, Brownian bridges and
+Euler-Maruyama. See `docs/CONTINUATION_0.290.0.md`.
+
+## v0.284.0: Azzalini skew distributions
+
+Added `skewnorm_*` and `acskewt_*` with density, probability, quantile,
+analytic moment and random generation interfaces. See
+`docs/CONTINUATION_0.284.0.md`.
+
+## v0.283.0: Transformed continuous distributions
+
+Added `transformed_distribution` for monotone and two-branch transformations,
+analytic density and stable log-tail evaluation, and quantile inversion.
+See `docs/CONTINUATION_0.283.0.md`.
+
+## v0.278.0: Grouped regression and coefficient equality
+
+Added `oneway_ls_fit` with common and group-specific residual variances,
+coefficient equality and structural-break tests, robust covariance, and
+upstream legacy weighting compatibility. See `docs/CONTINUATION_0.278.0.md`.
+
+## v0.277.0: Theil stochastic-restriction GLS
+
+Added generalized least squares with uncertain linear coefficient restrictions,
+spectral shrinkage, two covariance conventions, prior compatibility tests and
+penalty selection. See `docs/CONTINUATION_0.277.0.md`.
+
+## v0.276.0: Distribution-quantile GMM
+
+Added continuous distribution fitting through empirical CDF quantile matching,
+analytic optimal weights, optional user-defined CDF Jacobians, sandwich covariance,
+and goodness-of-fit inference. See `docs/CONTINUATION_0.276.0.md`.
+
+## v0.272.0: Tweedie variance-power estimation
+
+Added the Pearson estimating equation with log-scaled moments, root and
+identification diagnostics, and iterative Tweedie regression refitting.
+See `docs/CONTINUATION_0.272.0.md`.
+
+## v0.271.0: Weighted structured GEE
+
+Extended precision weighting to AR(1), nested, unstructured and stationary GEE,
+with weighted residual-pair moments and structured correlation solvers.
+See `docs/CONTINUATION_0.271.0.md`.
+
+## v0.270.0: Observation-weighted GEE
+
+Added weighted independence and exchangeable GEE, weighted association
+moments, two weighting conventions and cluster-sandwich inference.
+See `docs/CONTINUATION_0.270.0.md`.
+
+## v0.269.0: Equality-constrained GEE
+
+Added affine restrictions, covariance transformation and robust restriction
+score tests for the six ordinary GEE structures.
+See `docs/CONTINUATION_0.269.0.md`.
+
+## v0.268.0: Global odds-ratio categorical GEE
+
+Added fixed and estimated global odds ratios for binary, ordinal and nominal
+responses, symmetric pooling, and a working covariance shrinkage safeguard.
+See `docs/CONTINUATION_0.268.0.md`.
+
+## v0.267.0: GEE score tests
+
+Added robust tests of additional mean-model predictors using only the fitted
+null GEE, for all six ordinary working correlation structures.
+See `docs/CONTINUATION_0.267.0.md`.
+
+## v0.266.0: GEE QIC and QICu
+
+Added exact quasi-likelihood information criteria, optional statsmodels
+quadrature and independence-information trace. See `docs/CONTINUATION_0.266.0.md`.
+
+## v0.263.0: Unstructured GEE
+
+Added unrestricted working correlation with incomplete measurement schedules,
+pairwise residual moments, positive-definite shrinkage and cluster sandwich
+inference. See `docs/CONTINUATION_0.263.0.md`.
+
+## v0.262.0: Nested GEE
+
+Added hierarchical working correlations with moment variance-component
+estimates and efficient group summaries. See `docs/CONTINUATION_0.262.0.md`.
+
+## v0.261.0: Regularized quantile regression
+
+Added an ADMM exact pinball-loss solver with LASSO, ridge and elastic-net
+penalties, dual certificates and selected-model quantile refits.
+See `docs/CONTINUATION_0.261.0.md`.
+
+## v0.260.0: Square-root LASSO
+
+Added an ADMM conic splitting estimator with primal-dual certificates,
+weighted penalties and selected-model least squares. The three existing
+quantile regression bandwidth selectors and five kernels were already implemented.
+See `docs/CONTINUATION_0.260.0.md`.
+
+## v0.259.0: Regularized power-variance GLMs
+
+Added Gamma, inverse Gaussian and Tweedie elastic-net fitting with fixed
+dispersion, proximal Fisher scoring, KKT checks and selected-model refits.
+See `docs/CONTINUATION_0.259.0.md`.
+
+## v0.258.0: Ordinary count regression marginal effects
+
+Added log-mean effects, continuous and discrete contrasts, elasticities,
+fixed offsets/exposures, and analytical covariance for Poisson and NB1/NB2.
+See `docs/CONTINUATION_0.258.0.md`.
+
+## v0.257.0: Canonical GLM score tests
+
+Added omitted-predictor, equality-restriction and external-null score tests,
+with weighted nuisance projection, HC0 and statsmodels compatibility modes.
+See `docs/CONTINUATION_0.257.0.md`.
+
+## v0.256.0: Equality-constrained canonical GLMs
+
+Added `glm_fit_constrained`, null-space covariance, likelihood-ratio tests,
+and offsets for Bernoulli-logit and Poisson-log GLMs.
+See `docs/CONTINUATION_0.256.0.md`.
+
+## v0.255.0: Elastic-net regularized probit regression
+
+Added `probit_fit_regularized`, `probit_loglike_score_info`, and selected-model
+inference, with stable normal-tail scores and analytical observed information.
+See `docs/CONTINUATION_0.255.0.md`.
+
+## v0.254.0: Ordered logit and probit marginal effects
+
+Added `ordered_results%get_margeff` and `ordered_marginal_effects`, with
+analytical category-probability derivatives and threshold-aware covariance.
+See `docs/CONTINUATION_0.254.0.md`.
+
+## v0.253.0: Binary logit and probit marginal effects
+
+Added `glm_results%get_margeff`, `discrete_results%get_margeff`, and
+`binary_marginal_effects` with stable tails and analytic Jacobians. See
+`docs/CONTINUATION_0.253.0.md`.
+
+## v0.252.0: Multinomial marginal effects
+
+Added probability effects and delta-method inference for multinomial logit.
+See `docs/CONTINUATION_0.252.0.md`.
+
+## v0.251.0: Elastic-net unconditional multinomial regression
+
+Added `mnlogit_fit_regularized`, reusing the analytic softmax likelihood and
+shared proximal Newton solver. Supports scalar and per-coefficient penalties,
+rank-deficient designs, and selected-model covariance. See
+`docs/CONTINUATION_0.251.0.md`.
+
+## v0.250.0: Probit inflation for count regression
+
+Added probit inflation to ZIP, ZINB-P and ZIGP-P, analytical gate derivatives,
+link-aware predictions and bootstrap simulation, and HC0/HC1 and marginal effects
+for ZIGP. See `docs/CONTINUATION_0.250.0.md`.
+
+## v0.249.0: Elastic-net conditional regression
+
+Added shared proximal Newton regularized fitting for conditional logistic,
+Poisson and multinomial logistic regression, with scalar and coefficient-specific
+penalties, full KKT checks and optional selected-model refits. See
+`docs/CONTINUATION_0.249.0.md`.
+
+## v0.248.0: Generalized hurdle count regression
+
+Added independent NB1/NB2 variance powers, analytical information, stable
+NB-P likelihoods, identification checks for NB1 censored gates, and corresponding
+probability, marginal-effect and bootstrap updates. See
+`docs/CONTINUATION_0.248.0.md`.
+
+## v0.247.0: Generalized zero-inflated negative binomial regression
+
+Added ZINB1 to the existing logit-inflated count model and exposed
+`zero_inflated_negative_binomial_p_fit` and an analytical likelihood-score-information
+utility. See `docs/CONTINUATION_0.247.0.md`.
+
+---
+
+## v0.246.0: Generalized negative binomial regression
+
+Added `negative_binomial_p_fit` and raw-parameter likelihood, score,
+observed information and prediction utilities for ordinary NB1 and NB2.
+See `docs/CONTINUATION_0.246.0.md`.
+
+## v0.245.0: Kernel-smoothed covariance estimation
+
+Added `kernel_covariance` with grouped pair-sum factorization, automatic
+bandwidth selection, additive and product Gaussian kernels and log-space
+weight diagnostics. See `docs/CONTINUATION_0.245.0.md`.
+
+## v0.244.0: Omnibus and pairwise proportion chi-square tests
+
+Added `proportions_chisquare`, `proportions_chisquare_allpairs` and
+`proportions_chisquare_pairscontrol` with specified nulls, directional
+control comparisons and multiple-testing correction. See
+`docs/CONTINUATION_0.244.0.md`.
+
+## v0.243.0: Binomial rejection regions and equivalence power
+
+See `docs/CONTINUATION_0.243.0.md`.
+
+## v0.242.0: Count specification tests
+
+Added count probability OPG goodness-of-fit and generalized variance tests
+with score adjustment, complementary bins and robust covariance. See
+`docs/CONTINUATION_0.242.0.md`.
+
+## v0.241.0: Poisson diagnostics
+
+Added Dean and Cameron–Trivedi dispersion tests and regression-adjusted
+zero-modification tests. See `docs/CONTINUATION_0.241.0.md`.
+
+## v0.240.0: Poisson quantile and tolerance intervals
+
+Added `confint_quantile_poisson` and `tolerance_int_poisson` with exact
+central or approximate rate intervals, one- and two-sided count limits,
+and stable gamma tail evaluation. See `docs/CONTINUATION_0.240.0.md`
+and `docs/BUILD_VERIFICATION_0.240.0.md`.
+
+## v0.239.0: Empirical likelihood origin regression
+
+Added `el_origin_fit`, `el_origin_test`, and `el_origin_ci`, retaining the
+intercept estimating equation with its coefficient fixed at zero.
+Supports stochastic and fixed-regressor moments, joint slope tests,
+multistart profile optimization and automatic confidence-interval
+bracketing. See `docs/CONTINUATION_0.239.0.md` and
+`docs/BUILD_VERIFICATION_0.239.0.md`.
+
+## v0.238.0: Empirical likelihood accelerated failure-time regression
+
+Added `el_aft_fit`, `el_aft_test`, and `el_aft_ci` with Kaplan–Meier weighted
+regression, constrained censored-likelihood EM, multistart nuisance
+profiling, and bracketed coefficient confidence intervals. See
+`docs/CONTINUATION_0.238.0.md` and `docs/BUILD_VERIFICATION_0.238.0.md`.
+
+## v0.237.0: Empirical likelihood one-way ANOVA
+
+Added `el_anova`, an independent-groups empirical likelihood common-mean
+profile and fixed-mean test with a bracketed convex solver and group-specific
+probability constraints. See `docs/CONTINUATION_0.237.0.md` and
+`docs/BUILD_VERIFICATION_0.237.0.md`.
+
+## v0.236.0: Empirical likelihood confidence intervals
+
+Added likelihood-region projection intervals for means, variances, skewness,
+excess kurtosis and Pearson correlations. The linear subproblem uses reciprocal
+probability weights, and nonlinear endpoints use feasible multistart conditional
+gradient optimization. See `docs/CONTINUATION_0.236.0.md` and
+`docs/BUILD_VERIFICATION_0.236.0.md`.
+
+## v0.235.0: Empirical likelihood shape tests
+
+Added profile EL tests of skewness, excess kurtosis and their joint null.
+The existing dual solver is reused, with a two-dimensional positive-variance
+profile, deterministic multistart optimization and probability/moment checks.
+All 96 independent primal reference cases and 4,979 scalar comparisons passed;
+94 cases also match statsmodels after rescaling. See
+`docs/CONTINUATION_0.235.0.md` and `docs/BUILD_VERIFICATION_0.235.0.md`.
+
+## v0.234.0: Kaplan–Meier survival inference
+
+Added type-bound `quantile`, `quantile_ci`, and `simultaneous_cb` methods
+with all five upstream quantile-CI transformations and both 95% Hall–Wellner
+transformations, using the existing product-limit fit. All 56 datasets and
+26,368 scalar comparisons passed, including 54 upstream-checked datasets.
+See `docs/CONTINUATION_0.234.0.md` and `docs/BUILD_VERIFICATION_0.234.0.md`.
+
+## v0.233.0: Cox residual diagnostics and cluster covariance
+
+Added `phreg_diagnostics` at arbitrary Cox coefficients, with martingale,
+Schoenfeld and score residuals, exact Efron score decomposition, risk-set
+means, informative-row masks, cluster scores and CR0 covariance. Extended
+`phreg_fit` with optional cluster labels; retained naive covariance and
+unchanged MLE. Optional legacy residual conventions support comparison
+with statsmodels, without reproducing invalid risk-set handling. All 48
+cases and 67,425 scalar comparisons passed, including 32 direct upstream
+comparisons. See `docs/CONTINUATION_0.233.0.md` and
+`docs/BUILD_VERIFICATION_0.233.0.md`.
+
+## v0.232.0: Weighted and stratified survival tests
+
+Extended `survdiff` with k-sample log-rank, Gehan–Breslow, Tarone–Ware and
+Fleming–Harrington weights, stratification, delayed entry and a sorted
+risk-set sweep. All 96 reference cases and 3,187 scalar comparisons passed.
+See `docs/CONTINUATION_0.232.0.md`.
+
+## v0.231.0: Elastic-net regularized Cox regression
+
+Added `phreg_fit_regularized` and `phreg_regularized_results` to the duration
+module, with proximal Newton, soft thresholding, full KKT convergence tests,
+LASSO/ridge/mixed penalties, coefficient-specific weights and optional
+unpenalized refitting. The 48 reference datasets passed 10,018 comparisons.
+See `docs/CONTINUATION_0.231.0.md`.
+
+## v0.230.0: Kernel-adjusted competing risks
+
+Extended `statsmodels_kernel_survival` with marginal competing-risk
+cumulative incidence using local grouped Aalen–Johansen curves, optional
+Cox score reduction or direct scores, and marginal averaging. Both the
+documented and actual upstream score conventions are available. The
+72 reference cases passed 74,170 comparisons. See
+`docs/CONTINUATION_0.230.0.md`.
+
+## v0.229.0: Marginal survival with covariate-dependent censoring
+
+Added `statsmodels_kernel_survival`, combining two Cox fits with
+subject-specific kernel-weighted Kaplan–Meier curves and marginal
+averaging. Optional averaging weights stay attached to subjects, and
+simultaneous events use a common risk set. Forty-eight reference cases
+pass 13,358 comparisons. See `docs/CONTINUATION_0.229.0.md`.
+
 ## v0.228.0: Maximum-likelihood one-step influence
 
-`mle_influence` translates the general score-based
-one-step diagnostics in `statsmodels.stats.outliers_influence.MLEInfluence`,
-using observation-level scores and an observed information matrix. It
-provides approximate deleted-observation coefficient changes, DFBETAS,
-Cook's distance, generalized leverage, studentized and score residuals,
-and fitted-mean influence. The Fortran numerical test passed **48 datasets
-and 61,696 comparisons** against Python statsmodels 0.14.6, including
-Logit, Probit, Poisson and binomial GLM models. See
-`docs/CONTINUATION_0.228.0.md` and `docs/BUILD_VERIFICATION_0.228.0.md`.
+Added `statsmodels_mle_influence`, implementing generic score/Hessian
+one-step deletion diagnostics for likelihood models. Unlike the earlier
+GLM-specific implementation, it accepts arbitrary observation scores,
+information, covariance and optional response derivatives. Forty-eight
+Python statsmodels reference scenarios pass 61,696 comparisons, including
+Leverage, Cook's distance, DFBETAS and predicted-mean influence.
+See `docs/CONTINUATION_0.228.0.md`.
 
 ## v0.227.0: ARMAX regression with iterative feasible GLS
 
-`armax_gls_fit` implements iterative feasible GLS for
-regression with stationary ARMA errors (`statsmodels.tsa.arima.estimators.gls`).
-It alternates ARMA estimation and GLS using the full stationary Toeplitz
-covariance, with five ARMA estimator choices, coefficient histories,
-innovation variances and out-of-sample regression-mean prediction. Its
-58 deterministic statsmodels 0.14.6 reference systems passed 6,661 scalar
-comparisons before the final build. See `docs/CONTINUATION_0.227.0.md`.
+Added `statsmodels_armax_gls`, a stationary, nonseasonal ARMAX estimator
+based on alternating regression and ARMA-error estimation. It supports
+Yule-Walker and Burg AR estimators, MA innovations, Hannan-Rissanen ARMA,
+and exact Gaussian innovations MLE. The GLS step is calculated by full
+Toeplitz covariance whitening, equivalent to statsmodels' innovations
+whitening for stationary models, but less scalable for very large samples.
+Reference data includes one-, two- and three-step iterations, intermediate
+parameters, fitted values, residuals, and parameter covariances. See
+`docs/CONTINUATION_0.227.0.md`.
 
 ## v0.226.0: Heteroskedastic feasible GLS
 
-`feasible_gls_fit` implements heteroskedasticity-modelled
-feasible GLS from `statsmodels.regression.feasible_gls.GLSHet`. It estimates
-observation variances through a separate auxiliary regression and iterates
-weighted least squares. Supports identity/log links, initial observation
-weights, one-step or multi-step FGLS, prediction and parameter histories.
-The 48 deterministic Python statsmodels reference cases pass 12,080 numerical
-comparisons. See `docs/CONTINUATION_0.226.0.md` and
-`docs/BUILD_VERIFICATION_0.226.0.md`.
+Added `statsmodels_feasible_gls`: iterated weighted least squares with a
+separate variance regression, an identity or log variance link, and optional
+starting weights. Unlike GLS with a supplied covariance, this method learns
+the observation-level heteroskedasticity. Forty-eight reference scenarios
+reproduce Python statsmodels GLSHet estimates and histories. Strictly positive
+fitted variances are required; invalid predictions cause an explicit failure.
+See `docs/CONTINUATION_0.226.0.md`.
 
 ## v0.225.0: Simultaneous-equations 2SLS
 
-`sem2sls_fit` translates the simultaneous-equations
-**two-stage least-squares** algorithm in `statsmodels.sandbox.sysreg.Sem2SLS`.
-Each equation can have its own active regressors and designated endogenous
-columns, with a common instrument matrix. It reports projected first stages,
-structural fitted values, residuals, equation coefficients, and carefully
-separated second-stage and conventional IV covariance estimates. The 48
-reproducible Python statsmodels reference systems pass 94,932 numerical
-comparisons. See `docs/CONTINUATION_0.225.0.md` and
-`docs/BUILD_VERIFICATION_0.225.0.md`.
+Adds `statsmodels_sem2sls` with equation-specific instrumented covariate
+columns, a common first-stage instrument matrix, and separate second-stage OLS
+fits. A 48-case Python `statsmodels.sandbox.sysreg.Sem2SLS` reference suite
+covers variable equation sizes, correlated structural disturbances, singular-
+instrument validation, and differences between projected and structural
+residuals. Conventional IV covariance is only reported when the untouched
+regressors lie in the instrument space. See `docs/CONTINUATION_0.225.0.md`.
 
 ## v0.224.0: Autoregressive working correlation for GEE
 
-`gee_ar1_fit` estimates Gaussian, binomial-logit, and
-Poisson-log generalized estimating equations using a **grid-based AR(1)
-working correlation**. It computes autoregressive dependence from Pearson
-residuals, uses an O(n) tridiagonal precision matrix within each cluster, and
-reports robust sandwich as well as model-based covariance, fitted means, and
-predictions. The 60 deterministic Python statsmodels 0.14.6 reference datasets
-include negative association, offsets, and interleaved clusters. See
-`docs/CONTINUATION_0.224.0.md` and `docs/BUILD_VERIFICATION_0.224.0.md`.
+Adds `statsmodels_gee_ar1` with cluster-specific AR(1) precision, grid-based
+lag-one Pearson correlation moment updates, robust cluster sandwich and naive
+covariance inference. It implements Gaussian identity, binomial logit, and
+Poisson log links with offsets and public `gee_results` prediction. The
+Python statsmodels 0.14.6 reference suite contains 60 distinct datasets,
+including interleaved/unequal-sized groups and negative working correlation.
+See `docs/CONTINUATION_0.224.0.md`.
 
 ## v0.223.0: Bivariate extreme-value copula families
 
-Bivariate extreme-value copulas: Tawn's asymmetric
-logistic, Huesler-Reiss, and Tawn's asymmetric mixed models. The independent
-Fortran module supplies Pickands dependence functions and their analytic
-first/second derivatives, CDF/PDF/log-PDF, conditional distributions,
-upper-tail dependence, and pseudo-maximum-likelihood estimation for
-asymmetric logistic and Huesler-Reiss models. It passes 72 deterministic
-reference-model cases (30,035 numerical comparisons) and six pseudo-MLE
-cases. See `docs/CONTINUATION_0.223.0.md` and
-`docs/BUILD_VERIFICATION_0.223.0.md`.
+Adds `statsmodels_extreme_value_copula` for the asymmetric logistic
+(Tawn), Huesler-Reiss, and asymmetric mixed Pickands functions.
+The implementation includes analytical densities, derivatives, conditional
+CDFs, upper-tail dependence, and bivariate pseudo-MLE for two families.
+Numerical checks pass 72 independent Python reference cases, 30,035
+pointwise comparisons, and six optimized pseudo-MLE fits. Numerical
+cancellation in the Huesler-Reiss tail was eliminated through exact
+conditional-density identities. See `docs/CONTINUATION_0.223.0.md`.
 
 ## v0.222.0: GLM influence diagnostics
 
-`glm_influence` implements GLM case-deletion
-diagnostics for Gaussian, binomial-logit, Poisson-log, Gamma-log,
-inverse-Gaussian-log, and Tweedie-log models. Includes leverage, studentized
-residuals, Cook distance, parameter changes, DFBETAS, and scaled mean
-prediction changes. It passes 72 Python statsmodels 0.14.6 reference
-datasets. See `docs/CONTINUATION_0.222.0.md` and
-`docs/BUILD_VERIFICATION_0.222.0.md`.
+Implements `statsmodels_glm_influence` with case-deletion coefficient
+changes, standardized residuals, generalized leverage and Cook distance
+for six canonical and noncanonical GLM family/link pairs. Verification:
+72 reference datasets and 100,296 comparisons against Python statsmodels
+0.14.6. No external runtime dependency; uses existing SciFort helpers.
 
 ## v0.221.0: Standalone robust scale estimators
 
-Standalone robust scale estimation from
-`statsmodels.robust.scale`: `robust_mad`, `robust_iqr`, `qn_scale`,
-`huber_proposal2` (joint location and scale) and `huber_scale_fit`
-(residual scale for IRLS). The 80 deterministic reference datasets
-match statsmodels 0.14.6, including fixed-location Huber fits and
-variable tuning constants. See `docs/CONTINUATION_0.221.0.md` and
-`docs/BUILD_VERIFICATION_0.221.0.md`.
+Adds normalized MAD and interquartile scale, Qn using pairwise absolute
+differences, Huber's Proposal 2 joint location/scale and Huber's separate
+residual-scale iteration. All 80 Python statsmodels 0.14.6 reference cases
+passed (641 scalar comparisons). See `docs/CONTINUATION_0.221.0.md`.
 
 ## v0.220.0: Kaplan-Meier weighted nonparametric regression
 
-`censored_kernel_fit` implements Kaplan-Meier
-reweighted local-linear and local-constant kernel regression for censored
-responses, with Gaussian-product kernels, one or more continuous regressors,
-local slopes, leave-one-out CV, and automatic cross-validated bandwidths.
-The multidimensional local-linear model matches `KernelCensoredReg` in
-statsmodels 0.14.6 across 48 reference datasets. The legacy Python class
-has a one-predictor shape issue; the Fortran interface supports one-dimensional
-inputs. See `docs/CONTINUATION_0.220.0.md` and
-`docs/BUILD_VERIFICATION_0.220.0.md`.
+Adds independent local-linear and local-constant censored kernel regression
+with Gaussian continuous kernels, leave-one-out CV, automatic bandwidth
+selection and analytic local slopes. The local-linear case passes 48 Python
+statsmodels 0.14.6 reference datasets and 4,763 scalar comparisons. See
+`docs/CONTINUATION_0.220.0.md`.
 
 ## v0.219.0: Durbin–Levinson and Yule–Walker AR estimation
 
-`durbin_levinson_ar_fit` adds AR coefficient and
-innovation-variance estimates for every order from zero to p; the associated
-`yule_walker_ar_fit` exposes standalone moment-based AR(p) estimation.
-Both support adjusted/unadjusted autocovariances, optional demeaning,
-intermediate coefficients and forecasts. The new methods pass 160
-statsmodels reference cases. See `docs/CONTINUATION_0.219.0.md` and
-`docs/BUILD_VERIFICATION_0.219.0.md`.
+Adds `statsmodels_ar_moment_estimators`, a direct sample-autocovariance
+recursion for every AR order, with adjusted covariance and mean options,
+innovations variance paths, fitted values and forecasts. A standalone
+Yule–Walker interface reuses the identical moment equations. All 160
+statsmodels 0.14.6 reference cases pass (35,971 comparisons). See
+`docs/CONTINUATION_0.219.0.md`.
 
 ## v0.218.0: Burg autoregressive estimator
 
-`burg_ar_fit` and `burg_ar` add Burg's AR(p)
-parameter estimation, converting the already supported Burg partial
-autocorrelations into autoregressive coefficients. Includes innovation
-variance, mean treatment, fitted values, conditional forecasts, and numerical
-reference tests against statsmodels 0.14.6. See
-`docs/CONTINUATION_0.218.0.md` and `docs/BUILD_VERIFICATION_0.218.0.md`.
+Adds `statsmodels_burg_ar`, converting the existing Burg PACF calculations
+into AR(p) coefficients and innovation variance via the step-up recursion.
+Includes fitted values, conditional forecasts, zero-order semantics,
+96 Python statsmodels reference cases, and 19,500 scalar comparisons. See
+`docs/CONTINUATION_0.218.0.md`.
 
 ## v0.217.0: Fixed-dispersion NB2 generalized linear models
 
-`glm_negative_binomial_log` adds a fixed-alpha NB2
-negative-binomial generalized linear model, with log link, offsets, exposures,
-frequency/analytic weights, Fisher-scoring/IRLS, coefficient inference,
-likelihood, deviance and mean/zero-count predictions. This differs from
-maximum-likelihood discrete NB regression that estimates alpha. See
-`docs/CONTINUATION_0.217.0.md` and `docs/BUILD_VERIFICATION_0.217.0.md`.
+Adds `statsmodels_glm_negative_binomial`, an independent Fortran
+implementation of the fixed-alpha negative-binomial GLM with a log link.
+It includes weighted IRLS, optional offsets/exposures, likelihood and
+inference, and zero-count probability predictions. The new test passes 48
+reference cases with 12,517 scalar numerical comparisons. See
+`docs/CONTINUATION_0.217.0.md`.
 
 ## v0.216.0: Mean-field variational Bayesian mixed models
 
-Mean-field variational Bayes (`fit_vb`) for
-binomial and Poisson Bayesian generalized linear mixed models, with fixed
-and random effects, multiple log-variance classes, posterior means and SDs,
-ELBO optimization, analytic gradients, and posterior predictions. See
-`docs/CONTINUATION_0.216.0.md` and `docs/BUILD_VERIFICATION_0.216.0.md`.
+Adds `statsmodels_bayes_mixed_glm_vb`, providing independent Gaussian
+variational posterior approximations for the binomial and Poisson models in
+`statsmodels.genmod.bayes_mixed_glm`. It estimates fixed coefficients, random
+effect realizations, and shared log-standard-deviation classes with a BFGS
+optimizer and analytic ELBO gradients. The 12 numerical reference datasets
+passed with maximum fitted-parameter differences of 1.79e-6. See
+`docs/CONTINUATION_0.216.0.md`.
 
 ## v0.215.0: Three power-variance generalized linear models
 
-`glm_gamma_log`, `glm_inverse_gaussian_log` and
-`glm_tweedie_log` add three power-variance GLM families with log links,
-IRLS estimation, Pearson dispersion, standard errors, offsets/exposures,
-and mean/variance predictions. `glm_tweedie_log` fits quasi-likelihood
-models with `1 < var_power < 2` and exact-zero responses. See
-`docs/CONTINUATION_0.215.0.md` and `docs/BUILD_VERIFICATION_0.215.0.md`.
+Added Gamma and inverse-Gaussian log-link likelihood GLMs and a
+compound-Poisson-range Tweedie log-link quasi-GLM, all with Fisher scoring,
+Pearson dispersion and information-based inference, offsets, exposures,
+nonnegative-data validation and model-based variance predictions. The 54
+Python statsmodels 0.14.6 reference cases passed 25,266 numerical comparisons.
+See `docs/CONTINUATION_0.215.0.md`.
 
 ## v0.214.0: Zero-inflated generalized-Poisson regression
 
-`zero_inflated_generalized_poisson_fit`
-implements maximum-likelihood ZIGP-1/ZIGP-2 regression with logit zero
-inflation, analytic score and information, offsets, exposures, standard errors
-and count probability predictions. See `docs/CONTINUATION_0.214.0.md`
-and `docs/BUILD_VERIFICATION_0.214.0.md`.
+Introduces the GP-1/GP-2 zero-inflated regression estimator with analytic
+mixture likelihood derivatives, Hessian-based inference, logit inflation,
+offsets, exposures and count probability prediction. The 18 simulated
+reference datasets pass 108,879 numerical checks against statsmodels and
+independent SciPy differentiation. See `docs/CONTINUATION_0.214.0.md`.
 
 ## v0.213.0: Elastic-net regression
 
-`elastic_net_fit` translates the
-`statsmodels.base.elastic_net.fit_elasticnet` penalized likelihood for
-Gaussian, binomial and Poisson regression, including per-coefficient penalties,
-LASSO/ridge mixtures, offsets and exposures. See
-`docs/CONTINUATION_0.213.0.md` for examples and verification.
+Adds Gaussian, binomial, and Poisson LASSO/ridge/elastic-net fitting with
+per-coefficient penalties. See `docs/CONTINUATION_0.213.0.md`.
 
 ## v0.212.0: Nonlinear least-squares regression
 
-`statsmodels_nonlinear_ls` introduces **callback-driven nonlinear
-least-squares regression**, translating the optimization method in
-`statsmodels.miscmodels.nonlinls.NonlinearLS`. It supports optional analytic
-Jacobians or five-point finite differences, precision-weighted fitting,
-Levenberg–Marquardt optimization, parameter standard errors and predictions.
-
-```fortran
-use statsmodels, only : nonlinear_ls_fit, nonlinear_ls_results
-type(nonlinear_ls_results) :: fit
-! prediction is a user-supplied procedure: prediction(X,theta,fitted)
-fit = nonlinear_ls_fit(y, X, prediction, [1.0_dp, 0.5_dp, 0.0_dp])
-if (fit%status /= 0) error stop trim(fit%message)
-print *, fit%params, fit%bse
-```
-
-The 48 numerical reference cases pass 9,432 scalar comparisons against
-SciPy; unweighted parameter estimates are also checked against the legacy
-statsmodels nonlinear least-squares optimizer. See
-[v0.212.0 continuation notes](docs/CONTINUATION_0.212.0.md) and
-[build verification](docs/BUILD_VERIFICATION_0.212.0.md).
+Adds callback-driven `statsmodels_nonlinear_ls` for unconstrained nonlinear
+regression, with analytical or numerical Jacobians, optional precision
+weights, LM optimization, covariance and coefficient inference. All 48
+numerical datasets and 9,432 comparisons pass against independent SciPy
+references, including statsmodels-optimizer parameter cross-checks. See
+`docs/CONTINUATION_0.212.0.md`.
 
 ## v0.211.0: Left-truncated generalized-Poisson regression
 
-`statsmodels_truncated_generalized_poisson` translates **left-truncated
-GP-1/GP-2 regression** (`statsmodels.discrete.truncated_model.TruncatedLFGeneralizedPoisson`).
-It fits log-mean coefficients and the raw generalized-Poisson dispersion by
-maximum likelihood conditional on a count exceeding an integer truncation
-threshold. It also provides analytic scores, observed Hessians, standard
-errors, offsets/exposures, conditional means, variances and count probabilities.
-
-```fortran
-use statsmodels, only : truncated_generalized_poisson_fit, &
-    truncated_generalized_poisson_results
-type(truncated_generalized_poisson_results) :: fit
-! y(n)>truncation, X(n,k) includes an intercept if wanted.
-fit = truncated_generalized_poisson_fit(y, X, p=2, truncation=0)
-if (fit%status /= 0) error stop trim(fit%message)
-print *, fit%params, fit%bse, fit%predict(X)
-```
-
-In statsmodels 0.14.6 the truncated GP-2 gradient is incorrect; verification
-therefore uses the statsmodels log likelihood and independent derivatives,
-including finite-difference cross-checks. This was fixed in statsmodels 0.15.1.
-See [v0.211.0 continuation notes](docs/CONTINUATION_0.211.0.md) and
-[build verification](docs/BUILD_VERIFICATION_0.211.0.md).
+Implements independent GP-1/GP-2 `TruncatedLFGeneralizedPoisson` regression
+with conditional maximum likelihood for `Y>t`, negative or positive admissible
+raw dispersion, analytic score/information, conditional moments and PMF
+predictions. The 24 deterministic suites include underdispersed cases and
+73,743 numerical comparisons. See `docs/CONTINUATION_0.211.0.md`.
 
 ## v0.210.0: Generalized-Poisson regression
 
-`statsmodels_generalized_poisson` adds **GP-1 and GP-2 generalized-Poisson
-regression** (`statsmodels.discrete.discrete_model.GeneralizedPoisson`),
-with jointly estimated log-mean coefficients and dispersion, analytic score
-and observed information, maximum-likelihood standard errors, offsets,
-exposures, and mean/variance/count-PMF prediction. Both overdispersed and
-admissible underdispersed likelihoods are supported.
-
-```fortran
-use statsmodels, only : generalized_poisson_fit, generalized_poisson_results
-type(generalized_poisson_results) :: fit
-! y(n) is nonnegative integer; X(n,k) includes an intercept if desired.
-fit = generalized_poisson_fit(y, X, p=2)
-if (fit%status /= 0) error stop trim(fit%message)
-print *, fit%params, fit%bse
-```
-
-See [v0.210.0 continuation notes](docs/CONTINUATION_0.210.0.md) for the
-likelihood, public API, limits, tests, and reproduction commands.
+Adds GP-1 and GP-2 likelihood regression with dispersion, exact observed
+information and count prediction. See `docs/CONTINUATION_0.210.0.md`.
 
 ## v0.209.0: Treatment effect estimation
 
-`statsmodels_treatment_effects` translates five **binary-treatment causal
-point estimators** from `statsmodels.treatment.treatment_effects`:
-normalized inverse-probability weighting (IPW), regression adjustment (RA),
-augmented IPW (AIPW), AIPW with weighted outcome regressions, and IPW-weighted
-regression adjustment. Use provided propensity scores or fit a binomial-logit
-propensity model with the existing Fortran GLM implementation. Where supported,
-request ATE, ATT, or ATU.
-
-```fortran
-use statsmodels, only : teffects_fit, treatment_effects_results
-type(treatment_effects_results) :: fit
-! y(n), X(n,k), binary treatment(n), Z(n,q) include intercepts as needed
-fit = teffects_fit(y, X, treatment, 'aipw', propensity_exog=Z)
-if (fit%status /= 0) error stop trim(fit%message)
-print *, fit%ate, fit%pom0, fit%pom1
-```
-
-The current translation returns **point estimates only**; it does not yet
-implement statsmodels' joint-GMM inference or demonstrate that causal
-identification assumptions hold. See
-[v0.209.0 continuation notes](docs/CONTINUATION_0.209.0.md) for estimator
-formulas, API, verification, and limitations.
+Adds `statsmodels_treatment_effects` covering five binary treatment-effect
+point estimators (IPW, RA, AIPW, AIPW-WLS, and IPW-RA), full/treated/control
+targets as supported, and optionally fitted logistic propensity scores.
+The design reuses OLS, WLS and binomial GLM, with no new external dependency.
+See `docs/CONTINUATION_0.209.0.md`. Joint-GMM standard errors are deferred.
 
 ## v0.208.0: Seemingly unrelated regression (SUR)
 
-`statsmodels_sur` implements **seemingly unrelated regression (SUR)**,
-corresponding to `statsmodels.sandbox.sysreg.SUR`. It jointly estimates
-multiple linear regression equations with correlated errors, even when the
-equations have different regressors. Known-covariance GLS, two-step feasible
-GLS, and iterated feasible GLS are supported with coefficient covariance,
-likelihood and prediction.
-
-```fortran
-use statsmodels, only : sur_fit, sur_results
-type(sur_results) :: fit
-! y(n,m), X(n,kmax,m); active design counts for the m equations
-fit = sur_fit(y, X, [2,3], iterative=.true.)
-if (fit%status /= 0) error stop trim(fit%message)
-print *, fit%params, fit%bse, fit%sigma
-print *, fit%predict(Xnew)
-```
-
-See [v0.208.0 continuation notes](docs/CONTINUATION_0.208.0.md) for the
-input layout, derivation, numerical reference tests and limitations.
+Adds independent multivariate GLS estimation for systems of multiple
+regression equations with correlated disturbances, supporting known SPD
+covariance, two-step and iterated feasible GLS, heterogeneous equation
+regressors, joint coefficient covariance and likelihood, and prediction.
+42 numerical reference systems pass 12,889 comparisons against NumPy
+normal equations, including stacked statsmodels.GLS cross-checks. See
+`docs/CONTINUATION_0.208.0.md`.
 
 ## v0.207.0: Left-truncated negative-binomial P regression
 
-`statsmodels_truncated_negbin` implements the regression model
-`statsmodels.discrete.truncated_model.TruncatedLFNegativeBinomialP` for
-**overdispersed integer counts observed above a truncation cutoff**.
-It supports both NB-1 (`p=1`) and NB-2 (`p=2`), jointly estimates regression
-coefficients and positive dispersion, and reports observed-information MLE
-uncertainty. It includes optional offsets/exposures, intercept insertion,
-conditional means, variances and count probabilities. No new external
-library or runtime dependency is required.
-
-```fortran
-use statsmodels, only : truncated_negbin_fit, truncated_negbin_results
-type(truncated_negbin_results) :: fit
-! Integer y(:), real(dp) X(:,:), y(i) > truncation.
-fit = truncated_negbin_fit(y, X, p=2, truncation=1, &
-                           exposure=exposure, add_intercept=.true.)
-if (fit%status /= 0) error stop 'Truncated NB-P estimation failed'
-print *, fit%params, fit%bse, fit%alpha, fit%llf
-print *, fit%predict(Xnew)
-```
-
-See [v0.207.0 continuation notes](docs/CONTINUATION_0.207.0.md) for
-parameterization, verification, API details and limitations.
+Adds `statsmodels_truncated_negbin` for Python statsmodels
+`TruncatedLFNegativeBinomialP`, including NB-1 and NB-2, maximum-likelihood
+regression with positive fitted dispersion, score/information inference,
+offsets and exposures, and count predictions conditioned on Y exceeding the
+truncation cutoff. Independent reference tests cover 36 datasets and 99,387
+comparisons. See `docs/CONTINUATION_0.207.0.md`.
 
 ## v0.206.0: Left-truncated Poisson regression
 
-`statsmodels_truncated_poisson` implements
-`statsmodels.discrete.truncated_model.TruncatedLFPoisson`: log-link Poisson
-regression for count outcomes observed only above an integer truncation
-threshold. The independently implemented likelihood supports optional offsets,
-positive exposures, an automatic intercept, analytic score and information,
-maximum-likelihood estimation, coefficient inference, and conditional
-mean/variance/probability prediction.
-
-```fortran
-use statsmodels, only : truncated_poisson_fit, truncated_poisson_results
-type(truncated_poisson_results) :: fit
-! y(n) is integer and each y(i) is greater than truncation.
-fit = truncated_poisson_fit(y, X, truncation=1, exposure=exposure, &
-                            add_intercept=.true.)
-if (fit%status /= 0) error stop 'Truncated Poisson fit failed'
-print *, fit%params, fit%bse, fit%llf, fit%aic
-print *, fit%predict(Xnew)
-```
-
-See [v0.206.0 continuation notes](docs/CONTINUATION_0.206.0.md) for
-model equations, the full API, reference tests, and current limitations.
+Adds `statsmodels_truncated_poisson`, corresponding to Python statsmodels
+`TruncatedLFPoisson`, with Poisson log-tail likelihood, analytic gradient and
+information, maximum-likelihood inference, offsets and exposures, and
+conditional count predictions. Numerical reference fixtures cover 48 models,
+including several positive left-truncation thresholds. See
+`docs/CONTINUATION_0.206.0.md`.
 
 ## v0.205.0: Unconditional multinomial logistic regression
 
-`statsmodels_mnlogit` implements the unconditional multinomial logistic
-regression model `statsmodels.discrete.discrete_model.MNLogit` with an unordered
-categorical response. The model uses stable softmax probabilities, a damped
-Newton maximum-likelihood optimizer, analytic score/Fisher information,
-coefficient inference, and out-of-sample category probabilities.
-It complements the existing **conditional** multinomial logit and nominal GEE
-estimators; it is not a replacement for either one.
-
-The response labels must be integers `0, 1, ..., J-1`, with every category
-represented; category 0 is the reference. Model coefficients have shape
-`(nregressors, J-1)`, matching statsmodels conventions. For example:
-
-```fortran
-use statsmodels, only : mnlogit_fit, mnlogit_results
-type(mnlogit_results) :: fit
-! y(n) holds integer outcome labels; X(n,k) contains numeric regressors
-fit = mnlogit_fit(y, X, add_intercept=.true.)
-if (fit%status /= 0) error stop 'Multinomial MLE failed'
-print *, fit%params, fit%bse, fit%llf, fit%aic
-print *, fit%predict(Xnew)
-```
-
-See [v0.205.0 continuation notes](docs/CONTINUATION_0.205.0.md) for the
-public API, comparison fixtures, numerical limitations, and verification.
+Adds `statsmodels_mnlogit` with an independent implementation of Python
+`MNLogit`, including stable softmax probabilities, Newton MLE, covariance
+inference and direct score/information evaluation. 60 Python reference data
+sets pass. See `docs/CONTINUATION_0.205.0.md`.
 
 ## v0.203.0: Beta regression with mean and precision predictors
 
@@ -373,29 +749,6 @@ model with logit/log links, analytically differentiated beta likelihood,
 maximum-likelihood optimization, observed-information inference, and prediction.
 80 Python reference datasets and 50,742 comparisons pass; complete Fortran
 compilation checks pass. See `docs/CONTINUATION_0.203.0.md`.
-
-## v0.202.0: Full-covariance generalized least squares
-
-The `statsmodels` umbrella module now exports `gls_fit`, `gls`, and `gls_results`.
-Unlike weighted least squares, GLS accepts a **full symmetric positive definite
-observation covariance matrix**, including off-diagonal covariances. Variances
-can also be passed as a diagonal vector or scalar; omitting the covariance
-uses the identity matrix. Standard errors, t/F inference, and the concentrated
-Gaussian log likelihood follow Python statsmodels 0.14.6.
-
-```fortran
-use statsmodels, only : gls_fit, gls_results
-type(gls_results) :: fit
-! y(n), x(n,k), sigma(n,n) with n>k
-fit = gls_fit(y, x, sigma, add_intercept=.true.)
-if (fit%status /= 0) error stop 'GLS fit failed'
-print *, fit%params, fit%bse, fit%llf
-```
-
-The implementation is dependency-free beyond the existing bundled numerical
-modules and was checked against 220 Python statsmodels reference cases.
-Run `fpm test --target test_gls` and `fpm run --example gls_example`.
-See [v0.202.0 notes](docs/CONTINUATION_0.202.0.md) for details.
 
 ## v0.197.0: Innovations-based ARMA/ARIMA maximum likelihood
 
@@ -3394,55 +3747,23 @@ Run `python tools/verify_hannan_rissanen_gfortran.py --all` for reproducible tes
 
 ## v0.200.0 (2026-11-23) — grouped ProcessMLE and exact GP covariance adaptation
 
-The statsmodels-like `ProcessMLE` model is available through
-`process_mle_fit`, `process_mle_loglike`, `process_mle_score`, and
-`process_gaussian_covariance`. It jointly fits linear mean parameters and
-covariate-dependent, log-linked scale/smoothness and optional measurement-noise
-parameters with nonstationary Gaussian within-group covariance. Independent
-groups can be presented in arbitrary observation order. The analytic score,
-BFGS estimation, and observed-information standard errors are included.
-
-Also provided is `gp_exact_fit` / `gp_exact_results%predict`, a fixed-parameter
-exact Gaussian-process utility with a squared-exponential kernel,
-multidimensional coordinates, optional derivative observations, arbitrary
-symmetric positive-semidefinite observation-noise covariance, posterior mean,
-and joint latent and noisy predictive covariances. This utility implements a
-model beyond Python statsmodels' `ProcessMLE` and does not substitute for its
-nonstationary grouped model. Its kernel and coordinate-derivative formulas
-were adapted from the Apache-2.0-licensed [gpf](https://github.com/ots22/gpf),
-with attribution and license retained; see `THIRD_PARTY_NOTICES.md`. The
-[fortgp](https://github.com/lazy-fortran/fortgp) project informed the API,
-without copying its source or adding its dependencies.
-
-Use `fpm run --example process_gp_example` for a small runnable demonstration.
-For independent reference verification with GNU Fortran (without fpm), run:
-
-```text
-python tools/verify_process_regression_gfortran.py
-```
-
-Detailed coverage, numerical tests, and limitations are in
-`docs/CONTINUATION_0.200.0.md`.
-
-The main project is MIT-licensed, except where identified third-party source
-components retain their own licenses. In particular, the adapted RBF covariance
-algorithms in `src/gp_exact.f90` retain Apache-2.0 attribution and license.
+Added a grouped nonstationary Gaussian process regression likelihood, analytic
+score, BFGS maximum likelihood fit, standard errors and predictors; generated
+170 Python statsmodels comparison fixtures and five fit cases. Added a portable
+exact-GP utility supporting derivative observations and full observation-noise
+covariance, including covariance/derivative formulas adapted from the Apache-2.0
+`ots22/gpf` repository, plus 65 independent NumPy reference cases. Credited
+`gpf` and the MIT `fortgp` reference project in third-party notices.
+Detailed coverage and tests: `docs/CONTINUATION_0.200.0.md`.
 
 ## v0.201.0 (2026-11-23) — sparse projected-process DTC and FITC GPs
 
-The `statsmodels` module exports `gp_projected_fit` and `gp_projected_results`.
-The DTC (`method='dtc'`) and FITC (`method='fitc'`) approximate Gaussian
-processes use a small set of inducing points to avoid a dense `n x n` training
-covariance. The new module supports multiple input dimensions, value/derivative
-observations, nonuniform positive diagonal measurement-noise variances, normalized
-log marginal likelihoods and posterior full covariance matrices. These are
-**supplementary GP algorithms**, not direct methods of Python statsmodels.
-
-Run `fpm run --example gp_projected_example`. For a complete explanation,
-mathematical formulas, limitations and numerical tests, see
-[`docs/CONTINUATION_0.201.0.md`](docs/CONTINUATION_0.201.0.md). The DTC
-implementation adapts the projected-process approach from `ots22/gpf`
-(Apache-2.0), and FITC extends it; required notices are retained.
+Added `statsmodels_gp_projected` with diagonal independent observation noise,
+arbitrary inducing locations, anisotropic RBF covariance, derivative inputs,
+full joint predictive covariance, DTC and FITC covariance approximations,
+and an independently checked Gaussian log marginal likelihood. Source is
+attributed to Apache-2.0 `ots22/gpf`; FITC is a new extension. Detailed
+coverage, tests and limitations: `docs/CONTINUATION_0.201.0.md`.
 
 ## v0.210.0 (2026-11-23) — GP-1/GP-2 generalized-Poisson regression
 
@@ -3451,3 +3772,129 @@ analytic score and observed information, alpha inference, offsets/exposures,
 intercept insertion and count prediction. Verified against Python statsmodels
 0.14.6 with 32 fitted and eight underdispersion reference datasets. Detailed
 results, assumptions and limitations: `docs/CONTINUATION_0.210.0.md`.
+
+
+## v0.241.0 (2026-11-25) — Poisson dispersion and zero-inflation diagnostics
+
+Added the four public count diagnostics in `src/poisson_diagnostics.f90`:
+seven Dean/Cameron–Trivedi tests (including HC3), regression-adjusted zeros,
+van den Broek and Jansakul–Hinde scores. Corrected the upstream CT NB1
+predictor and JH degrees of freedom, with optional compatibility conventions.
+All 96 fitted-model reference datasets and 3,909 scalar comparisons passed.
+See `docs/CONTINUATION_0.241.0.md`.
+
+## v0.243.0 (2026-11-25) — binomial rejection regions and equivalence power
+
+Added exact equal-tail and TOST rejection regions, exact binomial TOST
+power and normal-based TOST power with normal or binomial probability
+calculation. Reused bundled SciFort stable incomplete-beta tails and
+improved existing one-sided binomial p-values. Corrected negative power
+for empty rejection regions, ambiguous inactive-tail endpoints and
+negative upper-count rounding. Added 2,935 independent reference cases
+and a public example. See `docs/CONTINUATION_0.243.0.md`.
+
+## v0.256.0 (2026-11-26) — equality-constrained GLM estimation
+
+Added `glm_fit_constrained` for Bernoulli-logit and Poisson-log models using
+a pivoted null-space parameterization for `R*beta=q`, with transformed covariance
+and likelihood-ratio inference. Added offsets to the existing canonical GLMs
+and prediction interface. See `docs/CONTINUATION_0.256.0.md`.
+
+## v0.264.0 (2026-11-26) — stationary GEE
+
+Added `gee_stationary_fit` and `gee_stationary_results` to `statsmodels_gee`
+with arbitrary integer measurement times or within-cluster grid order, lagwise
+residual moments, banded Cholesky solves, and positive-definite shrinkage.
+See `docs/CONTINUATION_0.264.0.md`.
+
+
+## v0.265.0 (2026-11-26) — bias-reduced GEE covariance
+
+Added Mancl–DeRouen covariance selection for independence, exchangeable, AR(1),
+nested, unstructured and stationary GEE, using coefficient-space cluster
+leverage corrections and explicit singular deletion diagnostics. See
+`docs/CONTINUATION_0.265.0.md`.
+
+## v0.273.0 (2026-11-26) — continuously updated IV/GMM
+
+Added linear and nonlinear continuously updated GMM estimation, a public criterion/gradient
+routine, HC0/HC1/Bartlett-HAC/iid weighting, full derivatives of the parameter-dependent weight
+matrix and convergence diagnostics. Reuses the existing IV/GMM inference and prediction API.
+See `docs/CONTINUATION_0.273.0.md`.
+
+
+## v0.274.0 (2026-11-26) — one-way clustered IV/GMM
+
+Added cluster-robust covariance for IV2SLS, clustered one-step/two-step/iterated
+linear and nonlinear GMM, and continuously updated clustered GMM, including
+analytic projected cluster-sum covariance derivatives, optional CR1 correction,
+and rank safeguards. See `docs/CONTINUATION_0.274.0.md`.
+
+## v0.279.0 (2026-11-27) — kernel ridge regression
+
+Added `kernel_ridge_fit` and `kernel_ridge_select` with six built-in kernels,
+custom kernel callbacks, out-of-sample prediction, optional unpenalized
+intercept, exact leave-one-out diagnostics from one Cholesky factorization
+and joint scale/ridge grid selection by LOOCV or GCV. See
+`docs/CONTINUATION_0.279.0.md`.
+
+## v0.280.0 (2026-11-27) — orthogonal-series density estimation
+
+Added `density_orthopoly_fit`, `density_orthopoly_select` and
+`orthopoly_vander` with five orthogonal basis options, automatic or explicit
+finite support, least-squares CV order selection, and optional clipping and
+normalization. See `docs/CONTINUATION_0.280.0.md`.
+
+## v0.281.0 (2026-11-27) — maximum product-of-spacings estimation
+
+Added `mps_fit`, `fit_mps`, `logmps` and `mps_criterion` with CDF/log-tail
+callbacks, optional analytic derivatives, grouped ties, BFGS fitting,
+inverse-Hessian inference and approximate Moran goodness-of-fit. See
+`docs/CONTINUATION_0.281.0.md`.
+
+## v0.282.0 (2026-11-27) — binned continuous-distribution estimation
+
+Added `fitbinned`, `fitbinnedgmm`, `binned_distribution_fit` and
+`binned_probabilities` with multinomial likelihood, two-step optimal GMM,
+legacy and identity weights, stable log tails, conditional ranges,
+multinomial covariance and goodness-of-fit. See
+`docs/CONTINUATION_0.282.0.md`.
+
+## v0.283.0 (2026-11-27) — transformed continuous distributions
+
+See `docs/CONTINUATION_0.283.0.md` for monotone and two-branch transforms.
+
+## v0.284.0 (2026-11-27) — Azzalini skew distributions
+
+See `docs/CONTINUATION_0.284.0.md` for skew-normal and skew-t distribution routines.
+
+## v0.285.0 (2026-11-27) — multivariate rectangle probabilities
+
+See `docs/CONTINUATION_0.285.0.md` for randomized quasi-Monte Carlo normal and t probabilities.
+
+## v0.286.0 (2026-11-27) — panel regression
+
+Added `panel_fit` and `repanel_cov` for pooled, between, fixed-effects and
+random-effects panel regression, iterative two-way absorption,
+variance-component estimation and clustered inference. See
+`docs/CONTINUATION_0.286.0.md`.
+
+## v0.287.0 (2026-11-27) — panel AR(1) regression
+
+Added `panel_ar1_fit` with conditional and stationary profile estimation,
+integer time gaps, entity fixed effects, known or estimated autoregression,
+and HC/cluster covariance. See `docs/CONTINUATION_0.287.0.md`.
+
+## v0.288.0 (2026-11-27) — short-panel feasible GLS
+
+Added `short_panel_gls_fit` and `short_panel_gls2_fit` for unrestricted
+within-entity covariance, residual moment and Gaussian EM updates for
+balanced/unbalanced panels, covariance regularization, and clustered
+inference. See `docs/CONTINUATION_0.288.0.md`.
+
+## v0.289.0 (2026-11-27) — discrete information-theoretic statistics
+
+Added Shannon, Renyi and Tsallis entropies, joint/conditional entropy, mutual
+information, KL and generalized divergences, equal-frequency and equal-width
+discretization, and weighted empirical joint probability tables. See
+`docs/CONTINUATION_0.289.0.md`.

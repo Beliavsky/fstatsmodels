@@ -5,17 +5,39 @@
 ! No Python statsmodels source code is copied.
 module statsmodels_mnlogit
     use, intrinsic :: iso_fortran_env, only : real64
-    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use scifort_normal, only: normal_isf
+    use statsmodels_conditional_enet, only : conditional_enet_result, fit_conditional_enet
     use statsmodels_regression, only : add_constant, ols, regression_results
     use scifort_linalg, only : cholesky_lower, solve_lower, linalg_status_success
     implicit none
     private
     integer, parameter :: dp = real64
-    public :: mnlogit_fit, multinomial_logit_fit, mnlogit_results
+    public :: mnlogit_fit, multinomial_logit_fit, mnlogit_results, mnlogit_fit_regularized
     public :: mnlogit_loglike_score, mnlogit_information, mnlogit_probabilities
+
+    public :: mnlogit_marginal_effects, mnlogit_marginal_effects_results
+
+    type :: mnlogit_marginal_effects_results
+        integer :: status=1
+        integer :: n_eval=0, n_categories=0
+        character(len=160) :: message='Not evaluated'
+        character(len=8) :: at='overall'
+        character(len=4) :: method='dydx'
+        real(dp) :: alpha=0.05_dp
+        logical :: has_inference=.false.
+        integer, allocatable :: regressor_index(:)   !! 1-based index in full design
+        integer, allocatable :: regressor_type(:)    !! 0 continuous, 1 binary, 2 count
+        real(dp), allocatable :: margeff(:,:)        !! (nonconstant regressors,J)
+        real(dp), allocatable :: margeff_obs(:,:,:)  !! (n_eval,nonconstant regressors,J), at=all
+        real(dp), allocatable :: jacobian(:,:)       !! category-major effect and coefficient ordering
+        real(dp), allocatable :: margeff_cov(:,:), margeff_se(:,:), zvalues(:,:), pvalues(:,:)
+        real(dp), allocatable :: lower(:,:), upper(:,:)
+    end type mnlogit_marginal_effects_results
 
     type :: mnlogit_results
         !! Category 0 is the reference. Column j of params describes category j vs 0.
+        real(dp), allocatable :: exog(:,:)           !! Training design, including inserted constant
         real(dp), allocatable :: params(:,:)          !! Coefficients (k,J-1), as in statsmodels MNLogit
         real(dp), allocatable :: bse(:,:)             !! Standard errors (k,J-1)
         real(dp), allocatable :: zvalues(:,:)         !! Wald z statistics (k,J-1)
@@ -35,12 +57,14 @@ module statsmodels_mnlogit
         integer :: df_model = 0                     !! (k - number of constant columns)*(J-1)
         integer :: df_resid = 0                     !! n - k*(J-1)
         integer :: iterations = 0                   !! Accepted Newton steps
-        integer :: status = 1                       !! 0 success; 1 invalid; 2 not converged; 3 singular
+        integer :: status = 1                       !! 0 success; 1 invalid; 2 not converged; 3 singular; 4 failed refit
         logical :: converged = .false.              !! Optimizer reached score tolerance
         logical :: inserted_intercept = .false.     !! add_constant inserted a column
         character(len=160) :: message = 'Not fitted' !! Error or convergence diagnostic
+        type(conditional_enet_result) :: regularization !! Penalized objective and selected-model inference
     contains
         procedure :: predict => mnlogit_predict
+        procedure :: get_margeff => mnlogit_marginal_effects
     end type mnlogit_results
 
 contains
@@ -182,6 +206,7 @@ contains
             fit%message='Fitted information matrix is singular'
             return
         end if
+        fit%exog=xd
         fit%params=reshape(theta,[k,j-1])
         fit%cov_params=cov
         allocate(fit%bse(k,j-1),fit%zvalues(k,j-1),fit%pvalues(k,j-1))
@@ -218,6 +243,129 @@ contains
         type(mnlogit_results) :: fit                  !! Fitted regression
         fit=mnlogit_fit(y,x,add_intercept,max_iter,tol,start_params)
     end function multinomial_logit_fit
+
+    function mnlogit_fit_regularized(y,x,alpha,l1_wt,alpha_vector,add_intercept, &
+                                     start_params,refit,max_iter,max_cd_iter,tol) result(fit)
+        !! Minimize -loglike/n + sum(alpha_i*(l1_wt*abs(beta_i)+(1-l1_wt)*beta_i**2/2)).
+        !! Penalty weights are flattened in category-major (Fortran column-major) order.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        logical, intent(in), optional :: add_intercept
+        real(dp), intent(in), optional :: start_params(:,:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_iter
+        integer, intent(in), optional :: max_cd_iter
+        real(dp), intent(in), optional :: tol
+        type(mnlogit_results) :: fit
+        real(dp), allocatable :: xd(:,:), start(:), score(:)
+        real(dp) :: ll, se, nan
+        integer :: n,k,j,m,h,a,b,active,constant_col
+        logical :: valid
+
+        n=size(y)
+        fit%nobs=n
+        fit%message='Need finite X(n,k) and contiguous outcome categories 0,...,J-1'
+        if (n<2 .or. size(x,1)/=n .or. size(x,2)<1) return
+        if (.not.all(ieee_is_finite(x))) return
+        if (any(y<0) .or. any(y>=100)) return
+        j=maxval(y)+1
+        if (j<2 .or. any([(count(y==h)==0,h=0,j-1)])) return
+        fit%n_categories=j
+        xd=x
+        if (present(add_intercept)) then
+            if (add_intercept) xd=add_constant(x)
+        end if
+        k=size(xd,2)
+        fit%inserted_intercept=k>size(x,2)
+        fit%nregressors=k
+        m=k*(j-1)
+        if (present(start_params)) then
+            fit%message='start_params must have shape (k,J-1) and finite entries'
+            if (size(start_params,1)/=k .or. size(start_params,2)/=j-1) return
+            if (.not.all(ieee_is_finite(start_params))) return
+            start=reshape(start_params,[m])
+        end if
+        ! Do not require full rank or n>m: positive ridge penalties can identify these models.
+        fit%regularization=fit_conditional_enet(callback,m,n,alpha,l1_wt,alpha_vector, &
+                                               start,refit,max_iter,max_cd_iter,tol,keep_l1_free=.true.)
+        fit%status=fit%regularization%status
+        fit%message=fit%regularization%message
+        fit%converged=fit%regularization%converged
+        fit%iterations=fit%regularization%iterations
+        if (.not.allocated(fit%regularization%params)) return
+        fit%exog=xd
+        fit%params=reshape(fit%regularization%params,[k,j-1])
+        fit%llf=fit%regularization%llf
+        allocate(score(m))
+        call evaluate(y,xd,fit%regularization%params,ll,valid,score=score)
+        if (.not.valid) then
+            fit%status=3
+            fit%message='Final multinomial likelihood evaluation failed'
+            fit%converged=.false.
+            return
+        end if
+        fit%gradient_inf_norm=maxval(abs(score))/real(n,dp)
+        fit%fittedvalues=mnlogit_probabilities(xd,fit%params,valid)
+        if (.not.valid) then
+            fit%status=3
+            fit%message='Final multinomial probability evaluation failed'
+            fit%converged=.false.
+            return
+        end if
+        active=size(fit%regularization%selected)
+        fit%df_model=active
+        fit%df_resid=n-active
+        constant_col=0
+        do h=1,k
+            if (abs(xd(1,h))<=1.0e-14_dp) cycle
+            if (maxval(abs(xd(:,h)-xd(1,h)))<=1.0e-12_dp*max(1.0_dp,abs(xd(1,h)))) then
+                constant_col=h
+                exit
+            end if
+        end do
+        if (constant_col>0) then
+            do h=1,active
+                if (mod(fit%regularization%selected(h)-1,k)+1==constant_col) fit%df_model=fit%df_model-1
+            end do
+        end if
+        ! Active-parameter counts give descriptive, not selection-adjusted, AIC/BIC.
+        fit%aic=-2.0_dp*fit%llf+2.0_dp*real(active,dp)
+        fit%bic=-2.0_dp*fit%llf+log(real(n,dp))*real(active,dp)
+        do h=0,j-1
+            fit%llnull=fit%llnull+real(count(y==h),dp)*log(real(count(y==h),dp)/real(n,dp))
+        end do
+        fit%llr=2.0_dp*(fit%llf-fit%llnull)
+        fit%prsquared=1.0_dp-fit%llf/fit%llnull
+        if (.not.fit%regularization%refitted) return
+        fit%cov_params=fit%regularization%cov_params
+        allocate(fit%bse(k,j-1),fit%zvalues(k,j-1),fit%pvalues(k,j-1))
+        nan=ieee_value(0.0_dp,ieee_quiet_nan)
+        fit%bse=0.0_dp
+        fit%zvalues=nan
+        fit%pvalues=nan
+        do h=1,active
+            a=mod(fit%regularization%selected(h)-1,k)+1
+            b=(fit%regularization%selected(h)-1)/k+1
+            se=sqrt(max(0.0_dp,fit%cov_params(fit%regularization%selected(h),fit%regularization%selected(h))))
+            fit%bse(a,b)=se
+            if (se>0.0_dp) then
+                fit%zvalues(a,b)=fit%params(a,b)/se
+                fit%pvalues(a,b)=erfc(abs(fit%zvalues(a,b))/sqrt(2.0_dp))
+            end if
+        end do
+    contains
+        subroutine callback(beta,llf,s,info,ok)
+            real(dp), intent(in) :: beta(:)
+            real(dp), intent(out) :: llf
+            real(dp), intent(out) :: s(:)
+            real(dp), intent(out) :: info(:,:)
+            logical, intent(out) :: ok
+            call evaluate(y,xd,beta,llf,ok,s,info)
+        end subroutine callback
+    end function mnlogit_fit_regularized
 
     subroutine mnlogit_loglike_score(y,x,params,llf,score,valid)
         !! Evaluate the exact log likelihood and analytic score at arbitrary coefficients.
@@ -302,7 +450,7 @@ contains
         real(dp), allocatable :: design(:,:)
         integer :: k
         if (present(valid)) valid=.false.
-        if (fit%status/=0.or..not.allocated(fit%params)) then
+        if ((fit%status/=0.and.fit%status/=4).or..not.allocated(fit%params)) then
             allocate(probs(0,0))
             return
         end if
@@ -322,6 +470,293 @@ contains
         end if
         probs=mnlogit_probabilities(design,fit%params,valid)
     end function mnlogit_predict
+
+    function mnlogit_marginal_effects(fit,x,at,method,dummy,count,atexog,alpha) result(res)
+        !! Marginal effects on each outcome probability (or log probability).
+        !! x optionally replaces the training design used to identify variable types.
+        class(mnlogit_results), intent(in) :: fit
+        real(dp), intent(in), optional :: x(:,:)
+        character(len=*), intent(in), optional :: at,method
+        logical, intent(in), optional :: dummy,count
+        real(dp), intent(in), optional :: atexog(:,:)
+        real(dp), intent(in), optional :: alpha
+        type(mnlogit_marginal_effects_results) :: res
+        real(dp), allocatable :: reference(:,:), design(:,:), b(:,:), row(:), tmp(:), p(:), lp(:), &
+            p0(:), p1(:), lp0(:), lp1(:), row0(:), row1(:), centered(:,:), effect(:,:), &
+            jac(:,:), cov(:,:), intermediate(:,:)
+        integer, allocatable :: indices(:), kinds(:)
+        logical :: discrete, counts, logy, logx, per_obs, valid, binary
+        integer :: k,j,n,r,m,d,h,i,c,l,a,v,idx,col,nref
+        real(dp) :: scale,delta,term,fac,step,critical,variance,roundoff,nan,invn,lower,upper
+        character(len=:), allocatable :: where_at,transform
+
+        res%message='Need a successful multinomial fit with finite coefficients'
+        if ((fit%status/=0.and.fit%status/=4).or..not.allocated(fit%params)) return
+        k=size(fit%params,1); j=size(fit%params,2)+1; m=k*(j-1)
+        if (k<1.or.j<2.or..not.all(ieee_is_finite(fit%params))) return
+        res%message='Invalid marginal-effect evaluation option or transformation'
+        where_at='overall'; transform='dydx'
+        if (present(at)) where_at=trim(adjustl(at))
+        if (present(method)) transform=trim(adjustl(method))
+        select case(where_at)
+        case('overall','mean','median','zero','all')
+        case default
+            return
+        end select
+        select case(transform)
+        case('dydx','eydx','dyex','eyex')
+        case default
+            return
+        end select
+        res%at=where_at; res%method=transform
+        logy=transform(1:2)=='ey'; logx=transform(3:4)=='ex'; per_obs=where_at=='all'
+        discrete=.false.; counts=.false.
+        if (present(dummy)) discrete=dummy
+        if (present(count)) counts=count
+        res%message='Discrete effects require dydx or eydx and overall, mean or all'
+        if ((discrete.or.counts).and.(logx.or.where_at=='median'.or.where_at=='zero')) return
+        res%alpha=0.05_dp
+        if (present(alpha)) res%alpha=alpha
+        res%message='alpha must be finite, strictly between zero and one'
+        if (.not.ieee_is_finite(res%alpha)) return
+        if (res%alpha<=0.0_dp.or.res%alpha>=1.0_dp.or.0.5_dp*res%alpha<=0.0_dp) return
+        res%message='Supply a finite reference design (or fit a model with a stored design)'
+        if (present(x)) then
+            call margins_design(x,fit%inserted_intercept,k,reference,valid)
+            if (.not.valid) return
+        else if (allocated(fit%exog)) then
+            call margins_design(fit%exog,fit%inserted_intercept,k,reference,valid)
+            if (.not.valid) return
+        else
+            return
+        end if
+        nref=size(reference,1)
+        allocate(indices(k),kinds(k)); r=0
+        do h=1,k
+            lower=minval(reference(:,h)); upper=maxval(reference(:,h))
+            if (lower==upper) cycle ! exclude all constant columns, not just an intercept
+            r=r+1; indices(r)=h; kinds(r)=0
+            binary=lower==0.0_dp.and.upper==1.0_dp.and.all(reference(:,h)==anint(reference(:,h)))
+            if (binary.and.discrete) kinds(r)=1
+            if (counts.and..not.binary.and.lower>=0.0_dp.and. &
+                all(reference(:,h)==anint(reference(:,h)))) kinds(r)=2
+        end do
+        res%message='No nonconstant regressors in the reference design'
+        if (r==0) return
+        res%regressor_index=indices(:r); res%regressor_type=kinds(:r)
+        res%message='Invalid evaluation design'
+        if (present(atexog)) then
+            call margins_design(atexog,fit%inserted_intercept,k,design,valid)
+            if (.not.valid) return
+        else
+            design=reference
+        end if
+        n=size(design,1)
+        select case(where_at)
+        case('mean')
+            ! Scale before summing to avoid overflowing the unscaled column sums.
+            design=reshape(sum(design/real(n,dp),dim=1),[1,k])
+        case('median')
+            allocate(tmp(n),row(k))
+            do h=1,k
+                tmp=design(:,h)
+                call margins_sort(tmp,1,n)
+                row(h)=0.5_dp*tmp((n+1)/2)+0.5_dp*tmp(n/2+1)
+            end do
+            design=reshape(row,[1,k]); deallocate(tmp,row)
+        case('zero')
+            allocate(row(k)); row=reference(1,:)
+            row(indices(:r))=0.0_dp
+            design=reshape(row,[1,k]); deallocate(row)
+        end select
+        n=size(design,1); d=r*j; res%n_eval=n; res%n_categories=j
+        invn=1.0_dp/real(n,dp)
+        allocate(b(k,j),row(k),row0(k),row1(k),p(j),lp(j),p0(j),p1(j),lp0(j),lp1(j), &
+            centered(k,j),effect(r,j))
+        b(:,1)=0.0_dp; b(:,2:)=fit%params
+        if (per_obs) then
+            allocate(res%margeff_obs(n,r,j))
+        else
+            allocate(res%margeff(r,j),jac(d,m)); res%margeff=0.0_dp; jac=0.0_dp
+        end if
+        res%message='Nonfinite probability or marginal-effect calculation'
+        do i=1,n
+            row=design(i,:)
+            call margins_softmax(row,b,p,lp,valid)
+            if (.not.valid) return
+            ! Coefficient minus the probability-weighted average, computed with
+            ! pairwise differences to preserve small dominant-category effects.
+            do c=1,j
+                centered(:,c)=0.0_dp
+                do l=1,j
+                    if (l==c) cycle
+                    centered(:,c)=centered(:,c)+p(l)*(b(:,c)-b(:,l))
+                end do
+            end do
+            do v=1,r
+                h=indices(v)
+                if (kinds(v)==0) then
+                    fac=1.0_dp
+                    if (logx) fac=row(h)
+                    do c=1,j
+                        scale=fac
+                        if (.not.logy) scale=scale*p(c)
+                        effect(v,c)=scale*centered(h,c)
+                        if (per_obs) cycle
+                        idx=(c-1)*r+v
+                        do l=2,j
+                            ! Avoid 1-P_l cancellation in dominant categories.
+                            delta=-p(l)
+                            if (c==l) delta=sum(p(:l-1))+sum(p(l+1:))
+                            do a=1,k
+                                col=(l-2)*k+a
+                                term=-row(a)*p(l)*centered(h,l)
+                                if (a==h) term=term+delta
+                                if (.not.logy) term=term+centered(h,c)*delta*row(a)
+                                jac(idx,col)=jac(idx,col)+invn*scale*term
+                            end do
+                        end do
+                    end do
+                else
+                    row0=row; row1=row; step=1.0_dp
+                    if (kinds(v)==1) then
+                        row0(h)=0.0_dp; row1(h)=1.0_dp
+                    else
+                        row0(h)=row(h)-1.0_dp; row1(h)=row(h)+1.0_dp; step=0.5_dp
+                    end if
+                    call margins_softmax(row0,b,p0,lp0,valid)
+                    if (.not.valid) return
+                    call margins_softmax(row1,b,p1,lp1,valid)
+                    if (.not.valid) return
+                    if (logy) then
+                        effect(v,:)=step*(lp1-lp0)
+                    else
+                        effect(v,:)=step*(p1-p0)
+                    end if
+                    if (per_obs) cycle
+                    do c=1,j
+                        idx=(c-1)*r+v
+                        do l=2,j
+                            lower=-p0(l); upper=-p1(l)
+                            if (c==l) then
+                                lower=sum(p0(:l-1))+sum(p0(l+1:))
+                                upper=sum(p1(:l-1))+sum(p1(l+1:))
+                            end if
+                            if (.not.logy) then
+                                lower=lower*p0(c); upper=upper*p1(c)
+                            end if
+                            do a=1,k
+                                col=(l-2)*k+a
+                                jac(idx,col)=jac(idx,col)+invn*step*(upper*row1(a)-lower*row0(a))
+                            end do
+                        end do
+                    end do
+                end if
+            end do
+            if (.not.all(ieee_is_finite(effect))) return
+            if (per_obs) then
+                res%margeff_obs(i,:,:)=effect
+            else
+                res%margeff=res%margeff+invn*effect
+            end if
+        end do
+        res%status=0; res%message='OK'
+        if (per_obs) return
+        if (.not.all(ieee_is_finite(jac)).or..not.all(ieee_is_finite(res%margeff))) then
+            res%status=2; res%message='Nonfinite marginal effects or Jacobian'; return
+        end if
+        res%jacobian=jac
+        if (.not.allocated(fit%cov_params)) then
+            res%message='OK; coefficient covariance unavailable, point estimates only'
+            return
+        end if
+        res%status=2; res%message='Invalid coefficient covariance or delta-method variance'
+        if (any(shape(fit%cov_params)/=[m,m])) return
+        if (.not.all(ieee_is_finite(fit%cov_params))) return
+        cov=0.5_dp*fit%cov_params+0.5_dp*transpose(fit%cov_params)
+        intermediate=matmul(jac,cov)
+        res%margeff_cov=matmul(intermediate,transpose(jac))
+        if (.not.all(ieee_is_finite(res%margeff_cov))) return
+        res%margeff_cov=0.5_dp*res%margeff_cov+0.5_dp*transpose(res%margeff_cov)
+        allocate(res%margeff_se(r,j),res%zvalues(r,j),res%pvalues(r,j),res%lower(r,j),res%upper(r,j))
+        critical=normal_isf(0.5_dp*res%alpha)
+        nan=ieee_value(0.0_dp,ieee_quiet_nan)
+        do c=1,j
+            do v=1,r
+                idx=(c-1)*r+v
+                variance=res%margeff_cov(idx,idx)
+                roundoff=128.0_dp*epsilon(1.0_dp)*sum(abs(intermediate(idx,:)*jac(idx,:)))
+                if (variance< -roundoff) return
+                variance=max(variance,0.0_dp); res%margeff_cov(idx,idx)=variance
+                res%margeff_se(v,c)=sqrt(variance)
+                res%lower(v,c)=res%margeff(v,c)-critical*res%margeff_se(v,c)
+                res%upper(v,c)=res%margeff(v,c)+critical*res%margeff_se(v,c)
+                res%zvalues(v,c)=nan; res%pvalues(v,c)=nan
+                if (variance>0.0_dp) then
+                    res%zvalues(v,c)=res%margeff(v,c)/res%margeff_se(v,c)
+                    res%pvalues(v,c)=erfc(abs(res%zvalues(v,c))/sqrt(2.0_dp))
+                end if
+            end do
+        end do
+        res%has_inference=.true.; res%status=0; res%message='OK'
+    end function mnlogit_marginal_effects
+
+    subroutine margins_design(x,inserted,k,design,valid)
+        real(dp), intent(in) :: x(:,:)
+        logical, intent(in) :: inserted
+        integer, intent(in) :: k
+        real(dp), allocatable, intent(out) :: design(:,:)
+        logical, intent(out) :: valid
+        valid=.false.
+        if (size(x,1)<1.or..not.all(ieee_is_finite(x))) return
+        if (inserted.and.size(x,2)==k-1) then
+            allocate(design(size(x,1),k)); design(:,1)=1.0_dp; design(:,2:)=x
+        else if (size(x,2)==k) then
+            design=x
+        else
+            return
+        end if
+        valid=.true.
+    end subroutine margins_design
+
+    subroutine margins_softmax(x,b,p,lp,valid)
+        real(dp), intent(in) :: x(:)
+        real(dp), intent(in) :: b(:,:)
+        real(dp), intent(out) :: p(:)
+        real(dp), intent(out) :: lp(:)
+        logical, intent(out) :: valid
+        real(dp) :: shift,denom
+        lp=matmul(x,b)
+        valid=all(ieee_is_finite(lp))
+        if (.not.valid) return
+        shift=maxval(lp); lp=lp-shift
+        p=exp(lp); denom=sum(p); p=p/denom; lp=lp-log(denom)
+        valid=all(ieee_is_finite(lp))
+    end subroutine margins_softmax
+
+    recursive subroutine margins_sort(x,lo,hi)
+        real(dp), intent(inout) :: x(:)
+        integer, intent(in) :: lo
+        integer, intent(in) :: hi
+        integer :: i,j
+        real(dp) :: pivot,t
+        if (lo>=hi) return
+        i=lo; j=hi; pivot=x(lo+(hi-lo)/2)
+        do
+            do while (x(i)<pivot)
+                i=i+1
+            end do
+            do while (x(j)>pivot)
+                j=j-1
+            end do
+            if (i>j) exit
+            t=x(i); x(i)=x(j); x(j)=t
+            i=i+1; j=j-1
+            if (i>j) exit
+        end do
+        if (lo<j) call margins_sort(x,lo,j)
+        if (i<hi) call margins_sort(x,i,hi)
+    end subroutine margins_sort
 
     subroutine evaluate(y,x,theta,llf,valid,score,information)
         !! Shared stable log-softmax, score, and exact Fisher information.

@@ -4,12 +4,13 @@
 module statsmodels_conditional_mnlogit
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
+    use statsmodels_conditional_enet, only: conditional_enet_result, fit_conditional_enet
     implicit none
     private
     integer, parameter :: dp=real64
     real(dp), parameter :: absent_log=-huge(1.0_dp)
     integer, parameter :: max_states=100000
-    public :: conditional_mnlogit_fit, conditional_mnlogit_results
+    public :: conditional_mnlogit_fit, conditional_mnlogit_results, conditional_mnlogit_fit_regularized
 
     type :: conditional_mnlogit_results
         real(dp), allocatable :: params(:,:)       !! slopes (n_predictors,n_categories-1); category 0 is reference
@@ -29,14 +30,51 @@ module statsmodels_conditional_mnlogit
         integer :: status=1                       !! 0 success, 1 invalid input, 2 numerical failure
         logical :: converged=.false.              !! whether Newton optimizer converged
         character(len=160) :: message='Not estimated'
+        type(conditional_enet_result) :: regularization
     end type conditional_mnlogit_results
 contains
     function conditional_mnlogit_fit(y,x,groups,max_iter,tol) result(res)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        type(conditional_mnlogit_results) :: res
+        res=mnlogit_fit_impl(y,x,groups,max_iter,tol,.false.)
+    end function conditional_mnlogit_fit
+
+    function conditional_mnlogit_fit_regularized(y,x,groups,alpha,l1_wt,alpha_vector, &
+                                                 start_params,refit,max_iter,max_cd_iter,tol) result(res)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        real(dp), intent(in), optional :: start_params(:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_cd_iter
+        type(conditional_mnlogit_results) :: res
+        res=mnlogit_fit_impl(y,x,groups,max_iter,tol,.true., &
+                             alpha,l1_wt,alpha_vector,start_params,refit,max_cd_iter)
+    end function conditional_mnlogit_fit_regularized
+
+    function mnlogit_fit_impl(y,x,groups,max_iter,tol,regularized, &
+                             alpha,l1_wt,alpha_vector,start_params,refit,max_cd_iter) result(res)
         integer, intent(in) :: y(:)                 !! category outcome labels 0,1,...,K-1
         real(dp), intent(in) :: x(:,:)              !! predictors (n,p), WITHOUT intercept
         integer, intent(in) :: groups(:)            !! group identifiers (n), arbitrary integer values
         integer, intent(in), optional :: max_iter   !! maximum Newton iterations, default 100
         real(dp), intent(in), optional :: tol        !! score tolerance, default 1e-9
+        logical, intent(in) :: regularized
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: l1_wt
+        real(dp), intent(in), optional :: alpha_vector(:)
+        real(dp), intent(in), optional :: start_params(:)
+        logical, intent(in), optional :: refit
+        integer, intent(in), optional :: max_cd_iter
         type(conditional_mnlogit_results) :: res
         integer :: n,p,k,d,ng,i,j,g,it,maxit,accept
         integer, allocatable :: labels(:),gidx(:),group_sizes(:),group_min(:),group_max(:),ids(:),counts(:)
@@ -62,7 +100,7 @@ contains
             return
         end if
         d=p*(k-1)
-        if (n<=d) then
+        if (.not.regularized .and. n<=d) then
             res%message='Insufficient observations for multinomial coefficients'
             return
         end if
@@ -103,12 +141,46 @@ contains
             res%n_groups_used=res%n_groups_used+1
             res%nobs_used=res%nobs_used+group_sizes(g)
         end do
-        if (res%nobs_used<=d .or. res%n_groups_used<2) then
+        if (res%n_groups_used<1 .or. &
+            (.not.regularized .and. (res%nobs_used<=d .or. res%n_groups_used<2))) then
             res%message='Insufficient informative groups for conditional multinomial fit'
             return
         end if
         allocate(theta(d),candidate(d),score(d),info(d,d),step(d),cov(d,d))
         theta=0.0_dp
+        if (regularized) then
+            res%regularization=fit_conditional_enet(evaluate_regularized,d,res%nobs_used,alpha,l1_wt, &
+                alpha_vector,start_params,refit,max_iter,max_cd_iter,tol)
+            res%status=res%regularization%status
+            res%message=res%regularization%message
+            res%converged=res%regularization%converged
+            res%iterations=res%regularization%iterations
+            if (.not.allocated(res%regularization%params)) return
+            theta=res%regularization%params
+            res%params=reshape(theta,[p,k-1])
+            res%llf=res%regularization%llf
+            res%score_norm=res%regularization%score_norm
+            if (res%regularization%refitted) then
+                res%cov_params=res%regularization%cov_params
+                allocate(res%bse(p,k-1),res%zvalues(p,k-1),res%pvalues(p,k-1))
+                res%bse=reshape(sqrt(max(0.0_dp,[(res%cov_params(i,i),i=1,d)])),[p,k-1])
+                res%zvalues=ieee_value(0.0_dp,ieee_quiet_nan)
+                res%pvalues=res%zvalues
+                do j=1,k-1
+                    do i=1,p
+                        if (res%bse(i,j)<=0.0_dp) cycle
+                        res%zvalues(i,j)=res%params(i,j)/res%bse(i,j)
+                        res%pvalues(i,j)=erfc(abs(res%zvalues(i,j))/sqrt(2.0_dp))
+                    end do
+                end do
+            end if
+            call predict_all(ok)
+            if (.not.ok) then
+                res%status=3
+                res%message='Conditional multinomial prediction failed'
+            end if
+            return
+        end if
         do it=1,maxit
             call evaluate_all(theta,ll,score,info,ok)
             if (.not.ok) then
@@ -186,22 +258,38 @@ contains
         res%pvalues=erfc(abs(res%zvalues)/sqrt(2.0_dp))
         res%llf=ll
         res%score_norm=maxval(abs(score))
-        allocate(res%fitted_probabilities(n,k))
-        res%fitted_probabilities=ieee_value(0.0_dp,ieee_quiet_nan)
-        do g=1,ng
-            if (group_min(g)==group_max(g)) cycle
-            ids=pack([(i,i=1,n)],gidx==g)
-            counts=[(count(y(ids)==j),j=0,k-1)]
-            call mn_group_prob(x,ids,counts,theta,res%fitted_probabilities,ok)
-            if (.not.ok) then
-                res%status=2
-                res%message='Conditional multinomial prediction failed'
-                return
-            end if
-        end do
+        call predict_all(ok)
+        if (.not.ok) then
+            res%status=2
+            res%message='Conditional multinomial prediction failed'
+            return
+        end if
         res%status=0
         res%message='Converged'
     contains
+        subroutine predict_all(valid)
+            logical, intent(out) :: valid
+            integer :: h,m,jcat
+            allocate(res%fitted_probabilities(n,k))
+            res%fitted_probabilities=ieee_value(0.0_dp,ieee_quiet_nan)
+            valid=.false.
+            do h=1,ng
+                if (group_min(h)==group_max(h)) cycle
+                ids=pack([(m,m=1,n)],gidx==h)
+                counts=[(count(y(ids)==jcat),jcat=0,k-1)]
+                call mn_group_prob(x,ids,counts,theta,res%fitted_probabilities,valid)
+                if (.not.valid) return
+            end do
+            valid=.true.
+        end subroutine predict_all
+        subroutine evaluate_regularized(b,ll,s,h,valid)
+            real(dp), intent(in) :: b(:)
+            real(dp), intent(out) :: ll
+            real(dp), intent(out) :: s(:)
+            real(dp), intent(out) :: h(:,:)
+            logical, intent(out) :: valid
+            call evaluate_all(b,ll,s,h,valid)
+        end subroutine evaluate_regularized
         subroutine evaluate_all(beta,llout,sout,iout,ok)
             real(dp), intent(in) :: beta(:)           !! flattened model coefficients
             real(dp), intent(out) :: llout             !! group conditional log likelihood
@@ -231,7 +319,7 @@ contains
             end do
             ok=ieee_is_finite(llout)
         end subroutine evaluate_all
-    end function conditional_mnlogit_fit
+    end function mnlogit_fit_impl
 
     subroutine mn_group_evaluate(y,x,ids,counts,beta,ll,score,info,ok)
         integer, intent(in) :: y(:)             !! all outcomes
@@ -252,6 +340,7 @@ contains
         p=size(x,2)
         k=size(counts)
         d=size(beta)
+        ll=0.0_dp
         ok=.false.
         call mn_state_geometry(counts,stride,digit,tot,ns,ok)
         if (.not.ok) return

@@ -1,5 +1,5 @@
 ! SPDX-License-Identifier: MIT
-! Independent-working-correlation ordinal and nominal categorical GEE.
+! Independent and global-odds-ratio ordinal and nominal categorical GEE.
 ! Follows statsmodels.genmod.generalized_estimating_equations.OrdinalGEE
 ! (OrdinalIndependence) and NominalGEE (NominalIndependence), version 0.14.6.
 !
@@ -10,7 +10,7 @@
 ! which differs from the full multinomial-logit derivative.
 ! Cluster sandwich covariance retains dependence of observations within groups.
 module statsmodels_categorical_gee
-    use, intrinsic :: iso_fortran_env, only : real64
+    use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
     implicit none
     private
@@ -18,6 +18,7 @@ module statsmodels_categorical_gee
     real(dp), parameter :: tiny_probability = 1.0e-13_dp
     public :: categorical_gee_results, ordinal_gee_fit, nominal_gee_fit
     public :: ordinal_gee, nominal_gee
+    public :: ordinal_gee_global_odds_fit, nominal_gee_global_odds_fit
 
     type :: categorical_gee_results
         real(dp), allocatable :: params(:)           !! cut intercepts then slopes (ordinal), category blocks (nominal)
@@ -37,6 +38,14 @@ module statsmodels_categorical_gee
         logical :: converged = .false.              !! true if Fisher scoring converged
         character(len=8) :: model = 'ordinal'       !! ordinal or nominal
         character(len=160) :: message = 'Not estimated'
+        character(len=24) :: cov_struct = 'independence'
+        real(dp) :: odds_ratio = 1.0_dp
+        real(dp) :: crude_odds_ratio = 1.0_dp
+        real(dp) :: expected_odds_ratio = 1.0_dp
+        real(dp) :: max_shrinkage = 0.0_dp
+        integer(int64) :: pair_count = 0_int64
+        integer :: corrected_tables = 0
+        logical :: association_estimated = .false.
     contains
         procedure :: predict_prob => categorical_predict_prob
     end type categorical_gee_results
@@ -436,6 +445,470 @@ contains
         ok=ieee_is_finite(ll) .and. all(ieee_is_finite(score)) .and. &
             all(ieee_is_finite(bread)) .and. all(ieee_is_finite(meat))
     end subroutine cat_eval
+
+    function ordinal_gee_global_odds_fit(y,x,groups,max_iter,tol,start_params,odds_ratio,statsmodels_compat) result(res)
+        !! Ordinal GEE with estimated or fixed global odds ratio, no intercept in x.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: start_params(:)
+        real(dp), intent(in), optional :: odds_ratio
+        logical, intent(in), optional :: statsmodels_compat
+        type(categorical_gee_results) :: res
+        res=cat_global_fit(y,x,groups,.true.,max_iter,tol,start_params,odds_ratio,statsmodels_compat)
+    end function ordinal_gee_global_odds_fit
+
+    function nominal_gee_global_odds_fit(y,x,groups,max_iter,tol,start_params,odds_ratio,statsmodels_compat) result(res)
+        !! Nominal GEE with estimated or fixed global odds ratio, highest category is reference.
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: start_params(:)
+        real(dp), intent(in), optional :: odds_ratio
+        logical, intent(in), optional :: statsmodels_compat
+        type(categorical_gee_results) :: res
+        res=cat_global_fit(y,x,groups,.false.,max_iter,tol,start_params,odds_ratio,statsmodels_compat)
+    end function nominal_gee_global_odds_fit
+
+    function cat_global_fit(y,x,groups,is_ordinal,max_iter,tol,start_params,odds_ratio,statsmodels_compat) result(res)
+        integer, intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: groups(:)
+        logical, intent(in) :: is_ordinal
+        integer, intent(in), optional :: max_iter
+        real(dp), intent(in), optional :: tol
+        real(dp), intent(in), optional :: start_params(:)
+        real(dp), intent(in), optional :: odds_ratio
+        logical, intent(in), optional :: statsmodels_compat
+        type(categorical_gee_results) :: res, initial
+        integer, allocatable :: labels(:), idx(:), counts(:), first(:), order(:), pos(:), cat(:)
+        real(dp), allocatable :: obs(:,:), mu(:,:), pred(:,:), beta(:), trial(:), bread(:,:), meat(:,:), &
+            score(:), delta(:), invbread(:,:), btrial(:,:), mtrial(:,:), strial(:), mutrial(:,:), ptrial(:,:)
+        real(dp) :: tolerance, theta, logtheta, logcrude, logexpected, lognew, change, step, ll, lltrial, shrink, st
+        real(dp) :: merit, trial_merit, hstep
+        real(dp), allocatable :: jac(:,:), scratch(:), base_trial(:)
+        real(dp), parameter :: loglimit=log(1.0e6_dp)
+        integer :: n,p,k,q,np,ng,i,j,g,it,attempt,maxit,unused,method
+        logical :: ok, compat, fixed, done
+
+        res%cov_struct='global_odds_ratio'
+        if (.not. is_ordinal) res%model='nominal'
+        n=size(y); p=size(x,2)
+        res%nobs=n
+        maxit=200
+        if (present(max_iter)) maxit=max_iter
+        tolerance=1.0e-9_dp
+        if (present(tol)) tolerance=tol
+        if (maxit<1 .or. .not. ieee_is_finite(tolerance)) then
+            res%message='Invalid iteration limit or tolerance'; return
+        end if
+        if (tolerance<=0.0_dp) then
+            res%message='Tolerance must be positive'; return
+        end if
+        fixed=present(odds_ratio)
+        compat=.false.
+        if (present(statsmodels_compat)) compat=statsmodels_compat
+        theta=1.0_dp
+        if (fixed) then
+            theta=odds_ratio
+            if (.not. ieee_is_finite(theta)) then
+                res%message='Nonfinite global odds ratio'; return
+            end if
+            if (theta<1.0e-6_dp .or. theta>1.0e6_dp) then
+                res%message='Global odds ratio must be in [1e-6,1e6]'; return
+            end if
+        end if
+        if (n<4 .or. p<1 .or. size(x,1)/=n .or. size(groups)/=n) then
+            res%message='Invalid response, design or cluster dimensions'; return
+        end if
+        if (.not. all(ieee_is_finite(x))) then
+            res%message='Nonfinite predictors'; return
+        end if
+        ! The existing independence fitter supplies a reliable initial mean model.
+        initial=categorical_fit(y,x,groups,is_ordinal,max(120,maxit),tolerance,start_params)
+        if (initial%status/=0) then
+            res%status=initial%status
+            res%message='Initial independence fit failed: '//trim(initial%message)
+            return
+        end if
+        res%categories=initial%categories
+        k=size(res%categories); q=k-1; np=size(initial%params)
+        ng=initial%n_groups; res%n_groups=ng
+        if (ng<2) then
+            res%message='At least two independent clusters required'; return
+        end if
+        allocate(labels(ng),idx(n),counts(ng),first(ng+1),order(n),pos(ng),cat(n),obs(n,q),mu(n,q),pred(n,k))
+        counts=0; g=0
+        do i=1,n
+            j=findloc(labels(:g),groups(i),dim=1)
+            if (j==0) then
+                g=g+1; labels(g)=groups(i); j=g
+            end if
+            idx(i)=j; counts(j)=counts(j)+1
+            cat(i)=findloc(res%categories,y(i),dim=1)
+            do j=1,q
+                if (is_ordinal) then
+                    obs(i,j)=merge(1.0_dp,0.0_dp,cat(i)>j)
+                else
+                    obs(i,j)=merge(1.0_dp,0.0_dp,cat(i)==j)
+                end if
+            end do
+        end do
+        if (int(maxval(counts),int64)*int(q,int64)>512_int64) then
+            res%message='At most 512 expanded binary indicators per cluster supported'; return
+        end if
+        first(1)=1
+        do g=1,ng
+            first(g+1)=first(g)+counts(g)
+            res%pair_count=res%pair_count+int(counts(g),int64)*int(counts(g)-1,int64)/2_int64
+        end do
+        pos=first(:ng)
+        do i=1,n
+            g=idx(i); order(pos(g))=i; pos(g)=pos(g)+1
+        end do
+        call gor_pool(obs,first,order,1.0_dp,.true.,compat,logcrude,res%corrected_tables)
+        res%crude_odds_ratio=exp(logcrude)
+        res%association_estimated=.not. fixed .and. res%pair_count>0_int64
+        if (.not. fixed) theta=exp(max(-loglimit,min(loglimit,logcrude)))
+        logtheta=log(theta)
+        allocate(beta(np),trial(np),bread(np,np),meat(np,np),score(np),delta(np),invbread(np,np), &
+                 btrial(np,np),mtrial(np,np),strial(np),mutrial(n,q),ptrial(n,k), &
+                 jac(np,np),scratch(np),base_trial(np))
+        beta=initial%params
+        if (present(start_params)) beta=start_params
+        done=.false.
+        do it=1,maxit
+            theta=exp(logtheta)
+            call gor_eval(x,cat,obs,first,order,beta,is_ordinal,theta,mu,pred,ll,bread,score,meat,shrink,ok)
+            if (.not. ok) then
+                res%status=3; res%message='Invalid global-odds probabilities or working covariance'; return
+            end if
+            call cat_solve(bread,score,delta,ok)
+            if (.not. ok) then
+                res%status=3; res%message='Singular global-odds sensitivity matrix'; return
+            end if
+            call gor_pool(mu,first,order,theta,.false.,compat,logexpected,unused)
+            change=0.0_dp
+            if (res%association_estimated) change=logcrude-logexpected
+            if (maxval(abs(delta))<=tolerance*(1.0_dp+maxval(abs(beta))) .and. abs(change)<=tolerance) then
+                done=.true.; exit
+            end if
+            ! The marginal likelihood is not a GEE merit function. Hold theta
+            ! fixed and reduce the norm of the preconditioned estimating equation.
+            ! If Fisher scoring fails to produce a descent direction, approximate
+            ! the Jacobian of the actual score by centered differences.
+            merit=norm2(delta)
+            if (maxval(abs(delta))<=tolerance*(1.0_dp+maxval(abs(beta)))) then
+                mutrial=mu
+                trial=beta
+                ok=.true.
+            else
+                do method=1,2
+                    if (method==2) then
+                        do j=1,np
+                            hstep=1.0e-5_dp*(1.0_dp+abs(beta(j)))
+                            base_trial=beta; base_trial(j)=beta(j)+hstep
+                            call gor_eval(x,cat,obs,first,order,base_trial,is_ordinal,theta,mutrial,ptrial,lltrial, &
+                                btrial,strial,mtrial,st,ok)
+                            if (.not. ok) exit
+                            scratch=strial
+                            base_trial(j)=beta(j)-hstep
+                            call gor_eval(x,cat,obs,first,order,base_trial,is_ordinal,theta,mutrial,ptrial,lltrial, &
+                                btrial,strial,mtrial,st,ok)
+                            if (.not. ok) exit
+                            jac(:,j)=(scratch-strial)/(2.0_dp*hstep)
+                        end do
+                        if (.not. ok) exit
+                        call cat_solve(jac,-score,delta,ok)
+                        if (.not. ok) exit
+                    end if
+                    step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+                    do attempt=1,30
+                        trial=beta+step*delta
+                        call gor_eval(x,cat,obs,first,order,trial,is_ordinal,theta,mutrial,ptrial,lltrial, &
+                            btrial,strial,mtrial,st,ok)
+                        if (ok) then
+                            call cat_solve(btrial,strial,scratch,ok)
+                            if (ok) then
+                                trial_merit=norm2(scratch)
+                                if (trial_merit<merit) exit
+                            end if
+                        end if
+                        ok=.false.
+                        step=0.5_dp*step
+                    end do
+                    if (ok) exit
+                end do
+            end if
+            if (.not. ok) exit
+            beta=trial
+            if (res%association_estimated) then
+                call gor_pool(mutrial,first,order,theta,.false.,compat,logexpected,unused)
+                ! Multiplicative update on the log scale, bounded step for stability.
+                lognew=logtheta+max(-1.0_dp,min(1.0_dp,logcrude-logexpected))
+                logtheta=max(-loglimit,min(loglimit,lognew))
+            end if
+        end do
+        theta=exp(logtheta)
+        call gor_eval(x,cat,obs,first,order,beta,is_ordinal,theta,mu,pred,ll,bread,score,meat,shrink,ok)
+        if (.not. ok) then
+            res%status=3; res%message='Invalid final global-odds working covariance'; return
+        end if
+        call cat_inverse(bread,invbread,ok)
+        if (.not. ok) then
+            res%status=3; res%message='Singular final global-odds sensitivity matrix'; return
+        end if
+        call gor_pool(mu,first,order,theta,.false.,compat,logexpected,unused)
+        res%odds_ratio=theta; res%expected_odds_ratio=exp(logexpected); res%max_shrinkage=shrink
+        res%params=beta; res%fitted_prob=pred; res%loglike=ll
+        res%score_inf_norm=maxval(abs(score)); res%cov_naive=invbread
+        res%cov_robust=matmul(matmul(invbread,meat),invbread)
+        res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
+        allocate(res%bse(np),res%zvalues(np),res%pvalues(np))
+        do j=1,np
+            res%bse(j)=sqrt(max(0.0_dp,res%cov_robust(j,j)))
+            res%zvalues(j)=ieee_value(1.0_dp,ieee_quiet_nan)
+            res%pvalues(j)=res%zvalues(j)
+            if (res%bse(j)>0.0_dp) then
+                res%zvalues(j)=beta(j)/res%bse(j)
+                res%pvalues(j)=erfc(abs(res%zvalues(j))/sqrt(2.0_dp))
+            end if
+        end do
+        res%iterations=min(it,maxit); res%converged=done
+        res%status=2; res%message='Global odds ratio GEE did not converge (iteration limit or boundary)'
+        if (done) then
+            res%status=0; res%message='Converged'
+        end if
+    end function cat_global_fit
+
+    pure real(dp) function gor_joint(p,q,theta) result(joint)
+        !! Joint success probability, rationalized quadratic solution.
+        real(dp), intent(in) :: p
+        real(dp), intent(in) :: q
+        real(dp), intent(in) :: theta
+        real(dp) :: d,a,disc,s
+        d=theta-1.0_dp
+        a=1.0_dp+d*(p+q)
+        disc=1.0_dp+2.0_dp*d*(p+q-2.0_dp*p*q)+d*d*(p-q)**2
+        s=sqrt(max(0.0_dp,disc))
+        if (a>=0.0_dp) then
+            joint=2.0_dp*theta*p*q/(a+s)
+        else
+            joint=(a-s)/(2.0_dp*d)
+        end if
+        joint=max(max(0.0_dp,p+q-1.0_dp),min(min(p,q),joint))
+    end function gor_joint
+
+    subroutine gor_pool(mu,first,order,theta,observed,compat,logor,corrected)
+        !! Inverse-variance pooled log odds ratio across indicator pairs.
+        real(dp), intent(in) :: mu(:,:)
+        integer, intent(in) :: first(:)
+        integer, intent(in) :: order(:)
+        real(dp), intent(in) :: theta
+        logical, intent(in) :: observed
+        logical, intent(in) :: compat
+        real(dp), intent(out) :: logor
+        integer, intent(out) :: corrected
+        real(dp) :: tab(4,size(mu,2),size(mu,2)), t(4), w, wsum, a,b,c,weight
+        integer :: g,i,j,h,l,ii,jj,orient,q
+        q=size(mu,2); tab=0.0_dp
+        do g=1,size(first)-1
+            do i=first(g)+1,first(g+1)-1
+                do j=first(g),i-1
+                    do h=1,q
+                        do l=1,h
+                            do orient=1,merge(1,2,compat)
+                                ii=order(i); jj=order(j); weight=1.0_dp
+                                if (.not. compat) weight=0.5_dp
+                                if (orient==2) then
+                                    ii=order(j); jj=order(i)
+                                end if
+                                a=mu(ii,h); b=mu(jj,l)
+                                if (observed) then
+                                    c=a*b
+                                else
+                                    c=gor_joint(a,b,theta)
+                                end if
+                                t=[max(0.0_dp,1.0_dp-a-b+c),max(0.0_dp,b-c),max(0.0_dp,a-c),c]
+                                tab(:,l,h)=tab(:,l,h)+weight*t
+                            end do
+                        end do
+                    end do
+                end do
+            end do
+        end do
+        logor=0.0_dp; wsum=0.0_dp; corrected=0
+        do h=1,q
+            do l=1,h
+                t=tab(:,l,h)
+                if (sum(t)<=0.0_dp) cycle
+                if (any(t<=0.0_dp)) then
+                    t=t+0.5_dp; corrected=corrected+1
+                end if
+                w=1.0_dp/sum(1.0_dp/t)
+                logor=logor+w*(log(t(1))+log(t(4))-log(t(2))-log(t(3)))
+                wsum=wsum+w
+            end do
+        end do
+        if (wsum>0.0_dp) logor=logor/wsum
+    end subroutine gor_pool
+
+    subroutine gor_eval(x,cat,obs,first,order,beta,is_ordinal,theta,mu,pred,ll,bread,score,meat,shrink,ok)
+        real(dp), intent(in) :: x(:,:)
+        integer, intent(in) :: cat(:)
+        real(dp), intent(in) :: obs(:,:)
+        integer, intent(in) :: first(:)
+        integer, intent(in) :: order(:)
+        real(dp), intent(in) :: beta(:)
+        logical, intent(in) :: is_ordinal
+        real(dp), intent(in) :: theta
+        real(dp), intent(out) :: mu(:,:)
+        real(dp), intent(out) :: pred(:,:)
+        real(dp), intent(out) :: ll
+        real(dp), intent(out) :: bread(:,:)
+        real(dp), intent(out) :: score(:)
+        real(dp), intent(out) :: meat(:,:)
+        real(dp), intent(out) :: shrink
+        logical, intent(out) :: ok
+        real(dp), allocatable :: v(:,:), v0(:,:), lmat(:,:), d(:,:), rhs(:,:), a(:), sc(:)
+        real(dp) :: m1,m2,c,vv,lambda,lo,hi,mid
+        real(dp), parameter :: relative_floor=0.10_dp
+        integer :: n,p,q,np,ng,g,m,ns,i,j,h,l,ii,jj,r,s,attempt
+        n=size(x,1); p=size(x,2); q=size(obs,2); np=size(beta); ng=size(first)-1
+        ok=.false.
+        call cat_predict(x,beta,is_ordinal,pred,ok)
+        if (.not. ok) return
+        ok=.false.
+        if (any(pred<=tiny_probability)) return
+        if (is_ordinal) then
+            do h=1,q
+                mu(:,h)=sum(pred(:,h+1:q+1),dim=2)
+            end do
+        else
+            mu=pred(:,:q)
+        end if
+        ll=0.0_dp
+        do i=1,n
+            ll=ll+log(pred(i,cat(i)))
+        end do
+        bread=0.0_dp; score=0.0_dp; meat=0.0_dp; shrink=0.0_dp
+        allocate(sc(np))
+        do g=1,ng
+            m=first(g+1)-first(g); ns=m*q
+            allocate(v(ns,ns),v0(ns,ns),lmat(ns,ns),d(ns,np),rhs(ns,np+1),a(ns))
+            v0=0.0_dp; d=0.0_dp
+            do i=1,m
+                ii=order(first(g)+i-1)
+                do h=1,q
+                    r=(i-1)*q+h; m1=mu(ii,h); vv=m1*(1.0_dp-m1)
+                    a(r)=obs(ii,h)-m1
+                    if (is_ordinal) then
+                        d(r,h)=vv; d(r,q+1:np)=vv*x(ii,:)
+                    else
+                        ! Preserve the existing statsmodels NominalGEE derivative convention.
+                        d(r,(h-1)*p+1:h*p)=vv*x(ii,:)
+                    end if
+                    do l=1,q
+                        s=(i-1)*q+l; m2=mu(ii,l)
+                        c=0.0_dp
+                        if (is_ordinal) then
+                            c=min(m1,m2)
+                        else if (h==l) then
+                            c=m1
+                        end if
+                        v0(r,s)=c-m1*m2
+                    end do
+                end do
+            end do
+            v=v0
+            do i=2,m
+                ii=order(first(g)+i-1)
+                do j=1,i-1
+                    jj=order(first(g)+j-1)
+                    do h=1,q
+                        r=(i-1)*q+h; m1=mu(ii,h)
+                        do l=1,q
+                            s=(j-1)*q+l; m2=mu(jj,l)
+                            c=gor_joint(m1,m2,theta)-m1*m2
+                            v(r,s)=c; v(s,r)=c
+                        end do
+                    end do
+                end do
+            end do
+            ! Preserve exact within-observation categorical covariance; only shrink
+            ! the between-observation blocks toward independence if required.
+            ! Require V_work >= relative_floor * V0 in the positive-definite
+            ! ordering. Bisection gives a continuous shrinkage policy instead
+            ! of jumps between a discrete ladder of trial shrinkage amounts.
+            lambda=0.0_dp
+            call gor_cholesky(v-relative_floor*v0,lmat,ok)
+            if (.not. ok) then
+                lo=0.0_dp; hi=1.0_dp
+                do attempt=1,40
+                    mid=0.5_dp*(lo+hi)
+                    call gor_cholesky((1.0_dp-mid)*v+(mid-relative_floor)*v0,lmat,ok)
+                    if (ok) then
+                        hi=mid
+                    else
+                        lo=mid
+                    end if
+                end do
+                lambda=hi
+            end if
+            call gor_cholesky((1.0_dp-lambda)*v+lambda*v0,lmat,ok)
+            if (.not. ok) return
+            shrink=max(shrink,lambda)
+            rhs(:,:np)=d; rhs(:,np+1)=a
+            call gor_chol_solve(lmat,rhs)
+            sc=matmul(transpose(d),rhs(:,np+1))
+            bread=bread+matmul(transpose(d),rhs(:,:np))
+            score=score+sc
+            do h=1,np
+                meat(h,:)=meat(h,:)+sc(h)*sc
+            end do
+            deallocate(v,v0,lmat,d,rhs,a)
+        end do
+        bread=0.5_dp*(bread+transpose(bread))
+        ok=all(ieee_is_finite(bread)) .and. all(ieee_is_finite(score)) .and. all(ieee_is_finite(meat))
+    end subroutine gor_eval
+
+    subroutine gor_cholesky(v,l,ok)
+        real(dp), intent(in) :: v(:,:)
+        real(dp), intent(out) :: l(:,:)
+        logical, intent(out) :: ok
+        real(dp) :: t, threshold
+        integer :: i,j,n
+        n=size(v,1); l=0.0_dp; ok=.false.
+        threshold=1.0e-12_dp*maxval(abs(v))
+        do j=1,n
+            t=v(j,j)-dot_product(l(j,:j-1),l(j,:j-1))
+            if (t<=threshold .or. .not. ieee_is_finite(t)) return
+            l(j,j)=sqrt(t)
+            do i=j+1,n
+                l(i,j)=(v(i,j)-dot_product(l(i,:j-1),l(j,:j-1)))/l(j,j)
+            end do
+        end do
+        ok=.true.
+    end subroutine gor_cholesky
+
+    subroutine gor_chol_solve(l,rhs)
+        real(dp), intent(in) :: l(:,:)
+        real(dp), intent(inout) :: rhs(:,:)
+        integer :: i,j,n
+        n=size(l,1)
+        do j=1,size(rhs,2)
+            do i=1,n
+                rhs(i,j)=(rhs(i,j)-dot_product(l(i,:i-1),rhs(:i-1,j)))/l(i,i)
+            end do
+            do i=n,1,-1
+                rhs(i,j)=(rhs(i,j)-dot_product(l(i+1:n,i),rhs(i+1:n,j)))/l(i,i)
+            end do
+        end do
+    end subroutine gor_chol_solve
 
     subroutine cat_predict(x,beta,is_ordinal,pred,ok)
         real(dp), intent(in) :: x(:,:)               !! new predictors (m,p)

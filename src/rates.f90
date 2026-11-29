@@ -4,12 +4,15 @@
 ! No NumPy, SciPy, BLAS, or LAPACK dependency is required by this module.
 module statsmodels_rates
     use, intrinsic :: iso_fortran_env, only : real64
-    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan, ieee_positive_inf
     implicit none
     private
     integer, parameter :: dp = real64
     real(dp), parameter :: sqrt_two = 1.414213562373095048801688724209698_dp
     real(dp), parameter :: tiny_divisor = 1.0e-300_dp
+    ! Validated range for new discrete quantile/interval algorithms.
+    integer, parameter :: interval_max_count = 100000000
+    real(dp), parameter :: interval_max_mean = real(interval_max_count,dp)
 
     type, public :: poisson_rate_test_result
         integer :: status = 1
@@ -33,6 +36,7 @@ module statsmodels_rates
     end type
 
     public :: test_poisson, confint_poisson
+    public :: confint_quantile_poisson, tolerance_int_poisson
     public :: test_poisson_2indep, confint_poisson_2indep, tost_poisson_2indep
     public :: etest_poisson_2indep
 
@@ -67,32 +71,68 @@ contains
         z=0.5_dp*(a+b)
     end function
 
-    pure real(dp) function gamma_p(a,x) result(p)
-        !! Regularized lower incomplete gamma function, series / continued fraction.
-        real(dp), intent(in) :: a           !! Gamma shape (positive)
-        real(dp), intent(in) :: x           !! Nonnegative argument
-        real(dp) :: s,term,ap,bb,c,d,h,an,delta,q
+    pure real(dp) function gamma_log_factor(a,x) result(lp)
+        !! log(x**a * exp(-x) / gamma(a)), without large cancellation near x=a.
+        real(dp), intent(in) :: a
+        real(dp), intent(in) :: x
+        real(dp) :: d,term,dev,r,r2
+        integer :: k
+        if (a<16.0_dp) then
+            lp=a*log(x)-x-log_gamma(a)
+            return
+        end if
+        d=(x-a)/a
+        if (abs(d)<=0.125_dp) then
+            ! log(1+d)-d = -d**2/2 + d**3/3 - ...
+            term=-d*d/2.0_dp
+            dev=term
+            do k=3,32
+                term=-term*d*real(k-1,dp)/real(k,dp)
+                dev=dev+term
+                if (abs(term)<=epsilon(1.0_dp)*abs(dev)) exit
+            end do
+            dev=a*dev
+        else
+            dev=a*(log(x)-log(a))+(a-x)
+        end if
+        r=1.0_dp/a
+        r2=r*r
+        lp=dev+0.5_dp*log(a)-0.91893853320467274178_dp &
+            -r*(1.0_dp/12.0_dp+r2*(-1.0_dp/360.0_dp+r2*(1.0_dp/1260.0_dp &
+            +r2*(-1.0_dp/1680.0_dp+r2*(1.0_dp/1188.0_dp-r2*691.0_dp/360360.0_dp)))))
+    end function
+
+    pure subroutine gamma_tails(a,x,p,q)
+        !! Regularized incomplete gamma tails, evaluated directly on the small side.
+        real(dp), intent(in) :: a
+        real(dp), intent(in) :: x
+        real(dp), intent(out) :: p
+        real(dp), intent(out) :: q
+        real(dp) :: s,term,ap,bb,c,d,h,an,delta,lp
         integer :: k
         if (x<=0.0_dp) then
-            p=0.0_dp
-        else if (x<a+1.0_dp) then
+            p=0.0_dp; q=1.0_dp
+            return
+        end if
+        lp=gamma_log_factor(a,x)
+        if (x<a+1.0_dp) then
             ap=a
             term=1.0_dp/a
             s=term
-            do k=1,2000
+            do k=1,250000
                 ap=ap+1.0_dp
                 term=term*x/ap
                 s=s+term
                 if (abs(term)<abs(s)*3.0e-15_dp) exit
             end do
-            p=s*exp(-x+a*log(x)-log_gamma(a))
+            p=max(0.0_dp,min(1.0_dp,exp(lp+log(s))))
+            q=1.0_dp-p
         else
             bb=x+1.0_dp-a
             c=1.0_dp/tiny_divisor
-            d=1.0_dp/max(abs(bb),tiny_divisor)
-            if (bb<0.0_dp) d=-d
+            d=1.0_dp/bb
             h=d
-            do k=1,2000
+            do k=1,250000
                 an=-real(k,dp)*(real(k,dp)-a)
                 bb=bb+2.0_dp
                 d=an*d+bb
@@ -104,37 +144,66 @@ contains
                 h=h*delta
                 if (abs(delta-1.0_dp)<3.0e-15_dp) exit
             end do
-            q=h*exp(-x+a*log(x)-log_gamma(a))
+            q=max(0.0_dp,min(1.0_dp,exp(lp+log(h))))
             p=1.0_dp-q
         end if
-        p=max(0.0_dp,min(1.0_dp,p))
+    end subroutine
+
+    pure real(dp) function gamma_p(a,x) result(p)
+        real(dp), intent(in) :: a
+        real(dp), intent(in) :: x
+        real(dp) :: q
+        call gamma_tails(a,x,p,q)
     end function
 
-    pure real(dp) function gamma_quantile(p,a) result(x)
-        !! Gamma(shape=a, scale=1) lower-tail quantile.
-        real(dp), intent(in) :: p           !! Quantile probability in [0,1)
-        real(dp), intent(in) :: a           !! Positive shape
-        real(dp) :: lo,hi
+    pure real(dp) function gamma_q(a,x) result(q)
+        real(dp), intent(in) :: a
+        real(dp), intent(in) :: x
+        real(dp) :: p
+        call gamma_tails(a,x,p,q)
+    end function
+
+    pure real(dp) function gamma_quantile(prob,a,upper_tail) result(x)
+        !! Gamma(shape=a, scale=1) inverse CDF or inverse survival probability.
+        real(dp), intent(in) :: prob
+        real(dp), intent(in) :: a
+        logical, intent(in), optional :: upper_tail
+        real(dp) :: lo,hi,p,q
         integer :: k
-        if (p<=0.0_dp) then
+        logical :: upper
+        upper=.false.; if (present(upper_tail)) upper=upper_tail
+        if (prob<=0.0_dp) then
             x=0.0_dp
+            if (upper) x=ieee_value(0.0_dp,ieee_positive_inf)
+            return
+        end if
+        if (prob>=1.0_dp) then
+            x=0.0_dp
+            if (.not.upper) x=ieee_value(0.0_dp,ieee_positive_inf)
             return
         end if
         lo=0.0_dp
         hi=max(1.0_dp,a)
         do k=1,100
-            if (gamma_p(a,hi)>=p) exit
+            call gamma_tails(a,hi,p,q)
+            if (upper) then
+                if (q<=prob) exit
+            else
+                if (p>=prob) exit
+            end if
             hi=hi*2.0_dp
         end do
-        do k=1,105
-            x=0.5_dp*(lo+hi)
-            if (gamma_p(a,x)<p) then
+        do k=1,1100
+            x=lo+0.5_dp*(hi-lo)
+            if (x<=lo .or. x>=hi) exit
+            call gamma_tails(a,x,p,q)
+            if ((upper .and. q>prob) .or. (.not.upper .and. p<prob)) then
                 lo=x
             else
                 hi=x
             end if
         end do
-        x=0.5_dp*(lo+hi)
+        x=lo+0.5_dp*(hi-lo)
     end function
 
     pure real(dp) function poisson_pmf(count,lambda) result(p)
@@ -143,8 +212,12 @@ contains
         if (lambda<=0.0_dp) then
             p=0.0_dp
             if (count==0) p=1.0_dp
+        else if (count==0) then
+            p=exp(-lambda)
+        else if (count>0) then
+            p=exp(gamma_log_factor(real(count,dp),lambda)-log(real(count,dp)))
         else
-            p=exp(real(count,dp)*log(lambda)-lambda-log_gamma(real(count+1,dp)))
+            p=0.0_dp
         end if
     end function
 
@@ -156,7 +229,7 @@ contains
         else if (lambda<=0.0_dp) then
             p=1.0_dp
         else
-            p=1.0_dp-gamma_p(real(count+1,dp),lambda)
+            p=gamma_q(real(count,dp)+1.0_dp,lambda)
         end if
     end function
 
@@ -220,7 +293,9 @@ contains
     pure logical function valid_count_exposure(count,exposure)
         integer, intent(in) :: count       !! Number of events, >=0
         real(dp), intent(in) :: exposure   !! Aggregate exposure, >0
-        valid_count_exposure=count>=0 .and. ieee_is_finite(exposure) .and. exposure>0.0_dp
+        valid_count_exposure=.false.
+        if (.not.ieee_is_finite(exposure)) return
+        valid_count_exposure=count>=0 .and. exposure>0.0_dp
     end function
 
     pure logical function valid_alternative(alt)
@@ -358,10 +433,10 @@ contains
         case('exact-c','gamma')
             res%lower=0.0_dp
             if (count>0) res%lower=gamma_quantile(aa/2.0_dp,c)/exposure
-            res%upper=gamma_quantile(1.0_dp-aa/2.0_dp,c+1.0_dp)/exposure
+            res%upper=gamma_quantile(aa/2.0_dp,c+1.0_dp,upper_tail=.true.)/exposure
         case('jeffreys','jeff')
             res%lower=gamma_quantile(aa/2.0_dp,c+0.5_dp)/exposure
-            res%upper=gamma_quantile(1.0_dp-aa/2.0_dp,c+0.5_dp)/exposure
+            res%upper=gamma_quantile(aa/2.0_dp,c+0.5_dp,upper_tail=.true.)/exposure
         case('sqrt')
             center=rate+z*z/(4.0_dp*exposure)
             half=z*sqrt(rate/exposure)
@@ -431,6 +506,194 @@ contains
             res%message='Nonfinite confidence interval'; return
         end if
         res%status=0; res%message='OK'
+    end function
+
+    pure integer function poisson_inverse_tail(prob,lambda,upper_tail) result(k)
+        !! Smallest k with P(X<=k)>=prob, or P(X>k)<=prob for upper-tail input.
+        !! Use integer bisection and the smaller probability, without rounding 1-prob to 1.
+        real(dp), intent(in) :: prob
+        real(dp), intent(in) :: lambda
+        logical, intent(in) :: upper_tail
+        real(dp) :: target
+        integer :: lo,hi,mid
+        logical :: use_upper
+        k=0
+        if (lambda<=0.0_dp) return
+        target=prob; use_upper=upper_tail
+        if (prob>0.5_dp) then
+            target=1.0_dp-prob; use_upper=.not.upper_tail
+        end if
+        lo=-1
+        hi=max(1,ceiling(lambda))
+        do
+            if (reached(hi)) exit
+            if (hi>=ishft(huge(hi),-1)) then
+                k=-1; return
+            end if
+            hi=2*hi
+        end do
+        do while (hi-lo>1)
+            mid=lo+(hi-lo)/2
+            if (reached(mid)) then
+                hi=mid
+            else
+                lo=mid
+            end if
+        end do
+        k=hi
+    contains
+        pure logical function reached(j)
+            integer, intent(in) :: j
+            real(dp) :: p,q
+            call gamma_tails(real(j,dp)+1.0_dp,lambda,p,q)
+            if (use_upper) then
+                reached=p<=target
+            else
+                reached=q>=target
+            end if
+        end function
+    end function
+
+    function confint_quantile_poisson(count,exposure,prob,exposure_new,method,alpha,alternative) result(res)
+        !! Confidence interval for the prob-quantile of a future Poisson count.
+        integer, intent(in) :: count
+        real(dp), intent(in) :: exposure
+        real(dp), intent(in) :: prob
+        real(dp), intent(in), optional :: exposure_new
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        type(poisson_rate_interval_result) :: res
+        res=poisson_count_interval(count,exposure,prob,.false.,exposure_new,method,alpha,alternative)
+    end function
+
+    function tolerance_int_poisson(count,exposure,prob,exposure_new,method,alpha,alternative) result(res)
+        !! Closed, equal-tail (or one-sided) tolerance interval with content prob.
+        integer, intent(in) :: count
+        real(dp), intent(in) :: exposure
+        real(dp), intent(in), optional :: prob
+        real(dp), intent(in), optional :: exposure_new
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        type(poisson_rate_interval_result) :: res
+        real(dp) :: content
+        content=0.95_dp; if (present(prob)) content=prob
+        res=poisson_count_interval(count,exposure,content,.true.,exposure_new,method,alpha,alternative)
+    end function
+
+    function poisson_count_interval(count,exposure,prob,tolerance,exposure_new,method,alpha,alternative) result(res)
+        integer, intent(in) :: count
+        real(dp), intent(in) :: exposure
+        real(dp), intent(in) :: prob
+        logical, intent(in) :: tolerance
+        real(dp), intent(in), optional :: exposure_new
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        type(poisson_rate_interval_result) :: res, rate_ci
+        real(dp) :: aa,newexp,lower_mean,upper_mean,tail
+        character(len=32) :: m,alt
+        integer :: k
+        if (.not.valid_count_exposure(count,exposure)) then
+            res%message='Invalid Poisson count or exposure'; return
+        end if
+        if (.not.ieee_is_finite(prob)) then
+            res%message='Nonfinite quantile probability or content'; return
+        end if
+        if (prob<=0.0_dp .or. prob>=1.0_dp) then
+            res%message='Probability must lie strictly between zero and one'; return
+        end if
+        aa=0.05_dp; if (present(alpha)) aa=alpha
+        if (.not.ieee_is_finite(aa)) then
+            res%message='Nonfinite alpha'; return
+        end if
+        if (aa<1.0e-12_dp .or. aa>=1.0_dp) then
+            res%message='Alpha must be in [1e-12,1)'; return
+        end if
+        alt='two-sided'; if (present(alternative)) alt=alternative
+        if (.not.valid_alternative(trim(alt))) then
+            res%message='Unknown alternative'; return
+        end if
+        if (alt/='two-sided') then
+            if (aa>=0.5_dp) then
+                res%message='One-sided alpha must be less than 0.5'; return
+            end if
+            aa=2.0_dp*aa
+        end if
+        newexp=1.0_dp; if (present(exposure_new)) newexp=exposure_new
+        if (.not.ieee_is_finite(newexp)) then
+            res%message='Nonfinite new exposure'; return
+        end if
+        if (newexp<0.0_dp) then
+            res%message='New exposure must be nonnegative'; return
+        end if
+        if (count>interval_max_count) then
+            res%message='Count exceeds validated quantile range (100000000)'; return
+        end if
+        m='exact-c'; if (present(method)) m=method
+        ! Work in units of the original total count to avoid rate overflow/underflow.
+        rate_ci=confint_poisson(count,1.0_dp,m,aa)
+        if (rate_ci%status/=0) then
+            res%message=rate_ci%message; return
+        end if
+        lower_mean=0.0_dp; upper_mean=0.0_dp
+        if (alt/='larger') lower_mean=scale_mean(rate_ci%lower,exposure,newexp)
+        if (alt/='smaller') upper_mean=scale_mean(rate_ci%upper,exposure,newexp)
+        if (lower_mean<0.0_dp .or. upper_mean<0.0_dp) then
+            res%message='Predicted mean exceeds validated quantile range (100000000)'; return
+        end if
+        tail=1.0_dp-prob
+        if (alt=='two-sided' .and. tolerance) tail=0.5_dp*tail
+        res%lower=0.0_dp
+        if (alt/='larger') then
+            if (tolerance .and. alt=='smaller') then
+                k=poisson_inverse_tail(prob,lower_mean,.true.)
+            else if (tolerance) then
+                k=poisson_inverse_tail(tail,lower_mean,.false.)
+            else
+                k=poisson_inverse_tail(prob,lower_mean,.false.)
+            end if
+            if (k<0) then
+                res%message='Lower quantile exceeds integer range'; return
+            end if
+            res%lower=real(k,dp)
+        end if
+        if (alt=='smaller') then
+            res%upper=ieee_value(0.0_dp,ieee_positive_inf)
+        else
+            if (tolerance .and. alt=='two-sided') then
+                k=poisson_inverse_tail(tail,upper_mean,.true.)
+            else
+                k=poisson_inverse_tail(prob,upper_mean,.false.)
+            end if
+            if (k<0) then
+                res%message='Upper quantile exceeds integer range'; return
+            end if
+            res%upper=real(k,dp)
+        end if
+        res%status=0; res%message='OK'
+    end function
+
+    pure real(dp) function scale_mean(bound,exposure,newexp) result(mu)
+        !! Compute bound*newexp/exposure, returning -1 outside the supported range.
+        real(dp), intent(in) :: bound
+        real(dp), intent(in) :: exposure
+        real(dp), intent(in) :: newexp
+        real(dp) :: logratio,logmean
+        mu=0.0_dp
+        if (bound<=0.0_dp .or. newexp<=0.0_dp) return
+        logratio=log(newexp)-log(exposure)
+        logmean=log(bound)+logratio
+        if (logmean>log(interval_max_mean)+1.0e-13_dp) then
+            mu=-1.0_dp; return
+        end if
+        if (logratio>log(tiny(1.0_dp))+1.0_dp .and. logratio<log(huge(1.0_dp))-1.0_dp) then
+            mu=bound*(newexp/exposure)
+        else
+            mu=exp(logmean)
+        end if
+        if (mu>interval_max_mean) mu=-1.0_dp
     end function
 
     function test_poisson_2indep(count1,exposure1,count2,exposure2,value,method,compare,alternative) result(res)

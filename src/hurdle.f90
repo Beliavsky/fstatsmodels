@@ -1,6 +1,6 @@
 ! SPDX-License-Identifier: MIT
-! Independent Fortran hurdle Poisson and hurdle NB2 regression.
-! Censored-Poisson or censored-NB2 zero model, truncated Poisson/NB2 main model.
+! Independent Fortran hurdle Poisson and hurdle NB-P regression.
+! Censored-Poisson or censored-NB-P zero model, truncated Poisson/NB-P main model.
 module statsmodels_hurdle
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_negative_inf
@@ -10,7 +10,7 @@ module statsmodels_hurdle
         count_bootstrap_confidence_set, count_invert_restricted_wild, &
         count_parametric_lr_results, count_parametric_lr_refit, count_simulate_model, count_invert_parametric_lr
     use statsmodels_regression, only: ols, add_constant, regression_results
-    use statsmodels_glm, only: glm_poisson, glm_results
+    use statsmodels_truncated_negbin, only: ordinary_nb_terms, ordinary_poisson_start
     use statsmodels_count_margins, only: count_marginal_effects, add_count_marginal_inference, &
         count_sandwich_covariance, count_cluster_covariance, count_cluster2_covariance, &
         count_unique_groups, count_unique_pairs, &
@@ -26,8 +26,12 @@ module statsmodels_hurdle
     integer, parameter :: dp=real64
     real(dp), parameter :: sqrt2=1.4142135623730950488016887242097_dp
     public :: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results
+    public :: hurdle_negative_binomial_p_fit
+    interface hurdle_negative_binomial_p_fit
+        module procedure hurdle_negative_binomial_fit
+    end interface
     type :: hurdle_results
-        !! Parameter order: [zero gamma, optional zero-NB2 alpha, count beta, optional count-NB2 alpha].
+        !! Parameter order: [zero gamma, optional zero-NB-P alpha, count beta, optional count-NB-P alpha].
         !! Both dispersion parameters use original scale in params and covariance.
         real(dp), allocatable :: params(:)            !! combined coefficients
         real(dp), allocatable :: bse(:)               !! observed-information standard errors
@@ -51,9 +55,11 @@ module statsmodels_hurdle
         real(dp), allocatable :: resid_response(:)    !! y - E[Y]
         real(dp), allocatable :: zero_mean(:)         !! uncensored zero-model mean lambda
         real(dp), allocatable :: main_mean(:)         !! untruncated count-model mean mu
-        real(dp), allocatable :: prob_zero(:)         !! hurdle P(Y=0), Poisson or NB2 censored gate
-        real(dp) :: alpha=0.0_dp                     !! count NB2 dispersion, 0 for Poisson
-        real(dp) :: alpha_zero=0.0_dp                !! zero-process NB2 dispersion, 0 for Poisson
+        real(dp), allocatable :: prob_zero(:)         !! hurdle P(Y=0), Poisson or NB-P censored gate
+        real(dp) :: alpha=0.0_dp                     !! count NB-P dispersion, 0 for Poisson
+        real(dp) :: alpha_zero=0.0_dp                !! zero-process NB-P dispersion, 0 for Poisson
+        integer :: p=0                              !! count power, 0 for Poisson
+        integer :: pzero=0                          !! zero power, 0 for Poisson
         character(len=8) :: zero_dist='poisson'    !! zero submodel: poisson or negbin
         real(dp) :: llf=0.0_dp                       !! maximized joint log likelihood
         real(dp) :: aic=0.0_dp                       !! -2*llf + 2*k
@@ -68,7 +74,7 @@ module statsmodels_hurdle
         logical :: converged=.false.                 !! maximizer and information both successful
         logical :: inserted_intercept=.false.        !! count intercept added automatically
         logical :: default_zero_design=.true.        !! zero design uses count design by default
-        character(len=8) :: model=''                 !! 'hpoisson' or 'hnb2'
+        character(len=8) :: model=''                 !! 'hpoisson', 'hnb1' or 'hnb2'
         character(len=160) :: message='Not fitted'     !! diagnostic status
     contains
         procedure :: predict => hurdle_predict
@@ -94,8 +100,8 @@ module statsmodels_hurdle
     end type hurdle_results
 contains
     function hurdle_poisson_fit(y,x,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2) result(fit)
-        !! Censored Poisson (default) or NB2 zero component; zero-truncated Poisson count.
+            groups,cluster_correction,groups2,pzero) result(fit)
+        !! Censored Poisson (default) or NB-P zero component; zero-truncated Poisson count.
         real(dp), intent(in) :: y(:)                     !! integer-valued nonnegative counts
         real(dp), intent(in) :: x(:,:)                   !! count predictors (n,k)
         real(dp), optional, intent(in) :: exog_zero(:,:) !! zero predictors (n,q), default count X
@@ -104,18 +110,19 @@ contains
         real(dp), optional, intent(in) :: tol           !! score convergence threshold
         real(dp), optional, intent(in) :: offset(:)     !! log-mean offset for both submodels
         real(dp), optional, intent(in) :: exposure(:)   !! positive exposure for both submodels
-        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB2
+        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB-P
         character(len=*), optional, intent(in) :: cov_type !! nonrobust (default), HC0, HC1 or cluster
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        integer, optional, intent(in) :: pzero !! NB variance power (1 or 2)
         type(hurdle_results) :: fit                      !! fitted results
         call fit_hurdle(y,x,'hpoisson',fit,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2)
+            groups,cluster_correction,groups2,pzero=pzero)
     end function hurdle_poisson_fit
     function hurdle_negative_binomial_fit(y,x,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2) result(fit)
-        !! Censored Poisson (default) or NB2 zero component; zero-truncated NB2 count.
+            groups,cluster_correction,groups2,p,pzero) result(fit)
+        !! Censored Poisson (default) or NB-P zero component; zero-truncated NB-P count.
         real(dp), intent(in) :: y(:)                     !! nonnegative integer-valued response
         real(dp), intent(in) :: x(:,:)                   !! count design matrix
         real(dp), optional, intent(in) :: exog_zero(:,:) !! hurdle design matrix, default count X
@@ -124,20 +131,22 @@ contains
         real(dp), optional, intent(in) :: tol           !! score convergence threshold
         real(dp), optional, intent(in) :: offset(:)     !! offset in both predictors
         real(dp), optional, intent(in) :: exposure(:)   !! exposure in both predictors
-        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB2
+        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB-P
         character(len=*), optional, intent(in) :: cov_type !! nonrobust (default), HC0, HC1 or cluster
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        integer, optional, intent(in) :: p !! NB variance power (1 or 2)
+        integer, optional, intent(in) :: pzero !! NB variance power (1 or 2)
         type(hurdle_results) :: fit                      !! fitted results
         call fit_hurdle(y,x,'hnb2',fit,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2)
+            groups,cluster_correction,groups2,p=p,pzero=pzero)
     end function hurdle_negative_binomial_fit
     subroutine fit_hurdle(y,x,model,fit,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2)
+            groups,cluster_correction,groups2,p,pzero)
         real(dp), intent(in) :: y(:)                     !! counts, n
         real(dp), intent(in) :: x(:,:)                   !! count predictors
-        character(len=*), intent(in) :: model           !! 'hpoisson' or 'hnb2'
+        character(len=*), intent(in) :: model           !! 'hpoisson', 'hnb1' or 'hnb2'
         type(hurdle_results), intent(out) :: fit         !! status and fit estimates
         real(dp), optional, intent(in) :: exog_zero(:,:) !! zero predictors, n by q
         logical, optional, intent(in) :: add_intercept  !! auto count intercept
@@ -145,21 +154,31 @@ contains
         real(dp), optional, intent(in) :: tol           !! score tolerance
         real(dp), optional, intent(in) :: offset(:)     !! common log-offset
         real(dp), optional, intent(in) :: exposure(:)   !! common exposure
-        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB2
+        character(len=*), optional, intent(in) :: zero_dist !! poisson (default) or negbin NB-P
         character(len=*), optional, intent(in) :: cov_type !! selected covariance estimator
         integer, optional, intent(in) :: groups(:) !! (n) cluster IDs; required only for cov_type=cluster
         logical, optional, intent(in) :: cluster_correction !! finite-cluster CR1 (default true), false CR0
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
+        integer, optional, intent(in) :: p !! NB variance power (1 or 2)
+        integer, optional, intent(in) :: pzero !! NB variance power (1 or 2)
         real(dp), allocatable :: design(:,:),z(:,:),off(:),theta(:),cov(:,:),mu(:),lambda(:),score(:),scores_i(:,:)
         real(dp) :: pi0,tolerance,average,var_y,alpha_start,scale,ll
         integer :: n,k,q,m,i,j,info,maxit,np,nzextra,ibeta,izalpha
         logical :: add_it,success,valid,zero_nb
         character(len=10) :: covariance_choice
         type(regression_results) :: reg
-        type(glm_results) :: start
         n=size(y)
         fit%nobs=n
         fit%model=model
+        if (model/='hpoisson') then
+            fit%p=2
+            if (present(p)) fit%p=p
+            if (fit%p/=1 .and. fit%p/=2) then
+                fit%message='p must be 1 or 2'
+                return
+            end if
+            if (fit%p==1) fit%model='hnb1'
+        end if
         covariance_choice='nonrobust'
         if (present(cov_type)) then
             select case(trim(adjustl(cov_type)))
@@ -228,14 +247,32 @@ contains
             select case (trim(zero_dist))
             case ('poisson')
                 fit%zero_dist='poisson'
-            case ('negbin','nb2')
+            case ('negbin','nb1','nb2')
                 fit%zero_dist='negbin'
+                fit%pzero=2
+                if (trim(zero_dist)=='nb1') fit%pzero=1
             case default
                 fit%message='zero_dist must be poisson or negbin'
                 return
             end select
         end if
         zero_nb=fit%zero_dist=='negbin'
+        if (present(pzero)) then
+            if (pzero/=1 .and. pzero/=2) then
+                fit%message='pzero must be 1 or 2'
+                return
+            end if
+            if (zero_nb) then
+                if (present(zero_dist)) then
+                    if ((trim(zero_dist)=='nb1' .and. pzero/=1) .or. &
+                        (trim(zero_dist)=='nb2' .and. pzero/=2)) then
+                        fit%message='pzero conflicts with zero_dist'
+                        return
+                    end if
+                end if
+                fit%pzero=pzero
+            end if
+        end if
         nzextra=0
         if (zero_nb) nzextra=1
         if (n<8 .or. size(x,1)/=n .or. size(x,2)<1) then
@@ -280,7 +317,7 @@ contains
         end if
         q=size(z,2)
         m=q+nzextra+k
-        if (model=='hnb2') m=m+1
+        if (model/='hpoisson') m=m+1
         ibeta=q+nzextra+1
         izalpha=q+1
         fit%n_zero=q
@@ -293,6 +330,19 @@ contains
         if (reg%status/=0 .or. reg%rank/=q) then
             fit%message='Hurdle design is rank-deficient'
             return
+        end if
+        if (fit%pzero==1) then
+            ! For NB1, log(-log(P0))=Z*gamma+offset+log(log(1+alpha)/alpha).
+            ! A constant in span(Z) makes the intercept/dispersion exactly confounded.
+            reg=ols([(1.0_dp,i=1,n)],z)
+            if (reg%status/=0) then
+                fit%message='Could not check NB1 zero-model identification'
+                return
+            end if
+            if (maxval(abs(reg%resid))<1.0e-10_dp) then
+                fit%message='NB1 zero dispersion not identified: constant in zero design span'
+                return
+            end if
         end if
         reg=ols(pack(y,y>0.0_dp),positive_design(design,y))
         if (reg%status/=0 .or. reg%rank/=k) then
@@ -328,11 +378,11 @@ contains
             off=off+log(exposure)
         end if
         ! With an intercept-only gate and a constant offset, binary zero/nonzero
-        ! outcomes cannot separately identify lambda and NB2 dispersion.
+        ! outcomes cannot separately identify lambda and NB-P dispersion.
         if (zero_nb .and. q==1) then
             if (maxval(abs(z(:,1)-z(1,1)))<1.0e-12_dp*max(1.0_dp,abs(z(1,1))) .and. &
                 maxval(abs(off-off(1)))<1.0e-12_dp*max(1.0_dp,abs(off(1)))) then
-                fit%message='NB2 zero dispersion not identified with constant zero-model mean'
+                fit%message='NB-P zero dispersion not identified with constant zero-model mean'
                 return
             end if
         end if
@@ -346,8 +396,7 @@ contains
         end if
         allocate(theta(m),cov(m,m))
         theta=0.0_dp
-        start=glm_poisson(y,design)
-        if (start%status==0) theta(ibeta:ibeta+k-1)=start%params
+        call ordinary_poisson_start(int(y),design,off,theta(ibeta:ibeta+k-1))
         if (zero_nb) theta(izalpha)=log(0.7_dp)
         pi0=real(n-np,dp)/real(n,dp)
         do j=1,q
@@ -357,22 +406,22 @@ contains
                 exit
             end if
         end do
-        if (model=='hnb2') then
+        if (model/='hpoisson') then
             average=sum(pack(y,y>0.0_dp))/real(np,dp)
             var_y=sum((pack(y,y>0.0_dp)-average)**2)/real(np,dp)
-            alpha_start=max(0.20_dp,min(2.0_dp,(var_y-average)/max(1.0_dp,average**2)))
+            alpha_start=max(0.20_dp,min(2.0_dp,(var_y-average)/max(1.0_dp,average**fit%p)))
             theta(m)=log(alpha_start)
         end if
-        call optimize_hurdle(y,design,z,off,model,zero_nb,theta,maxit,tolerance, &
+        call optimize_hurdle(y,design,z,off,fit%model,fit%pzero,theta,maxit,tolerance, &
             fit%iterations,fit%gradient_inf_norm,success)
         if (maxit>=30 .and. fit%gradient_inf_norm>tolerance) &
-            call polish_hurdle(y,design,z,off,model,zero_nb,theta,tolerance,fit%gradient_inf_norm,success)
+            call polish_hurdle(y,design,z,off,fit%model,fit%pzero,theta,tolerance,fit%gradient_inf_norm,success)
         if (.not. success) then
             fit%message='Hurdle maximum-likelihood optimizer did not converge'
             return
         end if
         fit%converged=.true.
-        call hurdle_covariance(y,design,z,off,model,zero_nb,theta,cov,info)
+        call hurdle_covariance(y,design,z,off,fit%model,fit%pzero,theta,cov,info)
         if (info/=linalg_status_success) then
             fit%message='Hurdle observed-information Hessian not positive definite'
             fit%converged=.false.
@@ -385,7 +434,7 @@ contains
             cov(izalpha,:)=cov(izalpha,:)*fit%alpha_zero
             cov(:,izalpha)=cov(:,izalpha)*fit%alpha_zero
         end if
-        if (model=='hnb2') then
+        if (model/='hpoisson') then
             fit%alpha=exp(theta(m))
             fit%params(m)=fit%alpha
             cov(m,:)=cov(m,:)*fit%alpha
@@ -406,14 +455,14 @@ contains
         fit%cov_params_nonrobust=cov
         fit%cov_params=cov
         if (covariance_choice/='nonrobust') then
-            call hurdle_loglike_score(y,design,z,off,model,zero_nb,theta,ll,score,valid,scores_i)
+            call hurdle_loglike_score(y,design,z,off,fit%model,fit%pzero,theta,ll,score,valid,scores_i)
             if (.not. valid .or. .not. all(ieee_is_finite(scores_i))) then
                 fit%message='Nonfinite individual hurdle likelihood scores'
                 fit%converged=.false.
                 return
             end if
             if (zero_nb) scores_i(:,izalpha)=scores_i(:,izalpha)/fit%alpha_zero
-            if (model=='hnb2') scores_i(:,m)=scores_i(:,m)/fit%alpha
+            if (model/='hpoisson') scores_i(:,m)=scores_i(:,m)/fit%alpha
             fit%score_obs=scores_i
             if (covariance_choice=='cluster') then
                 fit%cov_params=count_cluster_covariance(cov,scores_i,groups,fit%cluster_correction)
@@ -444,10 +493,10 @@ contains
         lambda=exp(matmul(z,theta(1:q))+off)
         fit%zero_mean=lambda
         fit%main_mean=mu
-        fit%prob_zero=exp(base_logp0(lambda,fit%alpha_zero))
-        fit%fittedvalues=hurdle_mean_vector(lambda,mu,fit%alpha,fit%alpha_zero)
+        fit%prob_zero=exp(base_logp0(lambda,fit%alpha_zero,fit%pzero))
+        fit%fittedvalues=hurdle_mean_vector(lambda,mu,fit%alpha,fit%alpha_zero,fit%p,fit%pzero)
         fit%resid_response=y-fit%fittedvalues
-        call hurdle_loglike_score(y,design,z,off,model,zero_nb,theta,ll,score,valid)
+        call hurdle_loglike_score(y,design,z,off,fit%model,fit%pzero,theta,ll,score,valid)
         if (.not. valid) then
             fit%message='Nonfinite likelihood at fitted parameters'
             fit%converged=.false.
@@ -504,164 +553,188 @@ contains
             out=log1p_small(-exp(-v))
         end if
     end function log_one_minus_exp_neg
-    pure elemental real(dp) function base_logp0(mu,alpha) result(out)
-        !! Untruncated Poisson or NB2 log Pr(Y=0).
-        real(dp), intent(in) :: mu      !! underlying mean
-        real(dp), intent(in) :: alpha   !! NB2 dispersion or zero
+    pure elemental real(dp) function base_logp0(mu,alpha,p) result(out)
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: alpha
+        integer, intent(in) :: p
         if (alpha==0.0_dp) then
             out=-mu
+        else if (p==1) then
+            out=-mu*(log1p_small(alpha)/alpha)
         else
             out=-log1p_small(alpha*mu)/alpha
         end if
     end function base_logp0
-    pure elemental real(dp) function base_logpmf(count,mu,alpha) result(out)
-        !! Untruncated Poisson or NB2 log PMF.
-        integer, intent(in) :: count   !! count, negative gives -infinity
-        real(dp), intent(in) :: mu      !! underlying mean (strictly positive)
-        real(dp), intent(in) :: alpha   !! dispersion or 0
-        real(dp) :: r,logscale
+    pure elemental real(dp) function base_logpmf(count,mu,alpha,p) result(out)
+        integer, intent(in) :: count
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: alpha
+        integer, intent(in) :: p
+        real(dp) :: se,sg,h11,h12,h22
         out=ieee_value(0.0_dp,ieee_negative_inf)
         if (count<0) return
-        if (alpha==0.0_dp) then
-            out=-mu+real(count,dp)*log(mu)-log_gamma(real(count,dp)+1.0_dp)
-        else
-            r=1.0_dp/alpha
-            logscale=log1p_small(alpha*mu)
-            out=log_gamma(real(count,dp)+r)-log_gamma(r)-log_gamma(real(count,dp)+1.0_dp) &
-                -r*logscale+real(count,dp)*(log(alpha)+log(mu)-logscale)
-        end if
+        call base_terms(count,mu,alpha,p,out,se,sg,h11,h12,h22)
     end function base_logpmf
-    pure elemental real(dp) function nonzero_probability(lambda,alpha_zero) result(out)
-        !! Positive-count hurdle probability, 1-P_zero_model(Y=0).
-        real(dp), intent(in) :: lambda     !! zero process underlying mean
-        real(dp), intent(in) :: alpha_zero !! zero process NB2 dispersion or zero
-        out=-expm1_small(base_logp0(lambda,alpha_zero))
+    pure subroutine base_terms(y,mu,alpha,p,ll,se,sg,h11,h12,h22)
+        integer, intent(in) :: y
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: alpha
+        integer, intent(in) :: p
+        real(dp), intent(out) :: ll
+        real(dp), intent(out) :: se
+        real(dp), intent(out) :: sg
+        real(dp), intent(out) :: h11
+        real(dp), intent(out) :: h12
+        real(dp), intent(out) :: h22
+        real(dp) :: r,haa
+        if (alpha==0.0_dp) then
+            ll=real(y,dp)*log(mu)-mu-log_gamma(real(y,dp)+1.0_dp)
+            se=real(y,dp)-mu; sg=0.0_dp; h11=-mu; h12=0.0_dp; h22=0.0_dp
+        else
+            r=mu**(2-p)/alpha
+            call ordinary_nb_terms(y,mu,r,2-p,ll,se,sg,h11,h12,h22,haa)
+        end if
+    end subroutine base_terms
+    pure elemental real(dp) function zero_eta_score(mu,alpha,p) result(out)
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: alpha
+        integer, intent(in) :: p
+        if (p==1) then
+            out=base_logp0(mu,alpha,p)
+        else
+            out=-mu/(1.0_dp+alpha*mu)
+        end if
+    end function zero_eta_score
+    pure elemental real(dp) function nonzero_probability(lambda,alpha_zero,pzero) result(out)
+        real(dp), intent(in) :: lambda
+        real(dp), intent(in) :: alpha_zero
+        integer, intent(in) :: pzero
+        out=-expm1_small(base_logp0(lambda,alpha_zero,pzero))
     end function nonzero_probability
-    pure elemental real(dp) function truncated_mean(mu,alpha) result(out)
-        !! E[Y | Y>0] for zero-truncated Poisson or NB2.
-        real(dp), intent(in) :: mu      !! untruncated mean
-        real(dp), intent(in) :: alpha   !! NB2 dispersion
-        out=mu/(-expm1_small(base_logp0(mu,alpha)))
+    pure elemental real(dp) function truncated_mean(mu,alpha,p) result(out)
+        real(dp), intent(in) :: mu
+        real(dp), intent(in) :: alpha
+        integer, intent(in) :: p
+        out=mu/(-expm1_small(base_logp0(mu,alpha,p)))
     end function truncated_mean
-    pure function hurdle_mean_vector(lambda,mu,alpha,alpha_zero) result(out)
-        real(dp), intent(in) :: lambda(:) !! hurdle Poisson means
-        real(dp), intent(in) :: mu(:)     !! main Poisson or NB2 means
-        real(dp), intent(in) :: alpha     !! NB2 dispersion
-        real(dp), intent(in) :: alpha_zero !! zero-model NB2 dispersion or zero
-        real(dp) :: out(size(mu))        !! unconditional means
-        out=nonzero_probability(lambda,alpha_zero)*truncated_mean(mu,alpha)
+    pure function hurdle_mean_vector(lambda,mu,alpha,alpha_zero,p,pzero) result(out)
+        real(dp), intent(in) :: lambda(:)
+        real(dp), intent(in) :: mu(:)
+        real(dp), intent(in) :: alpha
+        real(dp), intent(in) :: alpha_zero
+        integer, intent(in) :: p
+        integer, intent(in) :: pzero
+        real(dp) :: out(size(mu))
+        out=nonzero_probability(lambda,alpha_zero,pzero)*truncated_mean(mu,alpha,p)
     end function hurdle_mean_vector
-    subroutine hurdle_loglike_score(y,x,z,off,model,zero_nb,theta,ll,score,valid,score_obs,ll_obs)
-        !! Joint log likelihood/analytic score; dispersion internal on log scale.
-        real(dp), intent(in) :: y(:)             !! nonnegative integer responses
-        real(dp), intent(in) :: x(:,:)           !! positive count design (n,k)
-        real(dp), intent(in) :: z(:,:)           !! censored zero-model design (n,q)
-        real(dp), intent(in) :: off(:)           !! offset + log exposure, both processes
-        character(len=*), intent(in) :: model   !! hpoisson or hnb2 main count distribution
-        logical, intent(in) :: zero_nb          !! true for NB2 censored zero model
-        real(dp), intent(in) :: theta(:)         !! [gamma,log(alpha_zero)?,beta,log(alpha_count)?]
-        real(dp), intent(out) :: ll              !! joint log likelihood
-        real(dp), allocatable, intent(out) :: score(:) !! first derivatives of log likelihood
-        logical, intent(out) :: valid            !! true for admissible finite objective
-        real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! individual scores in internal coordinates
-        real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! individual log likelihood contributions
-        real(dp) :: previous_score(size(theta)),previous_ll
+    subroutine hurdle_loglike_score(y,x,z,off,model,zero_power,theta,ll,score,valid,score_obs,ll_obs,information)
+        !! Joint log likelihood, analytic score and observed information in internal coordinates.
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: z(:,:)
+        real(dp), intent(in) :: off(:)
+        character(len=*), intent(in) :: model
+        integer, intent(in) :: zero_power
+        real(dp), intent(in) :: theta(:)
+        real(dp), intent(out) :: ll
+        real(dp), allocatable, intent(out) :: score(:)
+        logical, intent(out) :: valid
+        real(dp), allocatable, optional, intent(out) :: score_obs(:,:)
+        real(dp), allocatable, optional, intent(out) :: ll_obs(:)
+        real(dp), allocatable, optional, intent(out) :: information(:,:)
         real(dp), allocatable :: etac(:),etaz(:)
-        real(dp) :: mu,lambda,alpha,r,az,logp0,qoverd,logscale,base_score, &
-            score_alpha,recip,zero_score,alpha_trunc,d,logp0z,qoverdz,azscore
-        integer :: n,k,q,i,j,iy,ibeta,icount,nextra
-        n=size(y)
-        k=size(x,2)
-        q=size(z,2)
-        nextra=0
-        if (zero_nb) nextra=1
-        ibeta=q+nextra+1
-        icount=ibeta+k
-        allocate(score(size(theta)))
+        real(dp) :: row(size(theta)),mu,lambda,alpha,az,li,li0,sz,gz,hz11,hz12,hz22, &
+            sc,gc,hc11,hc12,hc22,se0,sg0,h011,h012,h022,qoverd,d,w,lli
+        integer :: n,k,q,i,j,iy,ibeta,icount,nextra,p
+        logical :: zero_nb,count_nb
+        n=size(y); k=size(x,2); q=size(z,2)
+        zero_nb=zero_power>0; count_nb=model/='hpoisson'
+        p=0
+        if (count_nb) p=merge(1,2,model=='hnb1')
+        nextra=merge(1,0,zero_nb); ibeta=q+nextra+1; icount=ibeta+k
+        allocate(score(size(theta))); score=0.0_dp; ll=0.0_dp; valid=.false.
         if (present(score_obs)) allocate(score_obs(n,size(theta)))
         if (present(ll_obs)) allocate(ll_obs(n))
-        score=0.0_dp
-        ll=0.0_dp
-        valid=.false.
+        if (present(information)) then
+            allocate(information(size(theta),size(theta))); information=0.0_dp
+        end if
         etac=matmul(x,theta(ibeta:ibeta+k-1))+off
         etaz=matmul(z,theta(1:q))+off
         if (.not. all(ieee_is_finite(etac)) .or. .not. all(ieee_is_finite(etaz))) return
         if (any(abs(etac)>26.0_dp) .or. any(abs(etaz)>26.0_dp)) return
-        az=0.0_dp
+        az=0.0_dp; alpha=0.0_dp
         if (zero_nb) then
             if (theta(q+1)<-12.0_dp .or. theta(q+1)>5.0_dp) return
             az=exp(theta(q+1))
         end if
-        alpha=0.0_dp
-        r=0.0_dp
-        if (model=='hnb2') then
+        if (count_nb) then
             if (theta(icount)<-12.0_dp .or. theta(icount)>5.0_dp) return
             alpha=exp(theta(icount))
-            r=1.0_dp/alpha
         end if
         do i=1,n
-            if (present(score_obs)) previous_score=score
-            if (present(ll_obs)) previous_ll=ll
-            lambda=exp(etaz(i))
-            logp0z=base_logp0(lambda,az)
-            qoverdz=exp(logp0z)/(-expm1_small(logp0z))
-            iy=int(y(i))
-            zero_score=-lambda/(1.0_dp+az*lambda)
-            if (iy==0) then
-                ll=ll+logp0z
-            else
-                ll=ll+log_one_minus_exp_neg(-logp0z)
-                zero_score=-qoverdz*zero_score
+            row=0.0_dp; iy=int(y(i)); lambda=exp(etaz(i))
+            call base_terms(0,lambda,az,zero_power,li0,sz,gz,hz11,hz12,hz22)
+            lli=li0
+            if (iy>0) then
+                d=-expm1_small(li0); qoverd=exp(li0)/d; w=qoverd/d
+                lli=log_one_minus_exp_neg(-li0)
+                hz11=-qoverd*hz11-w*sz*sz
+                hz12=-qoverd*hz12-w*sz*gz
+                hz22=-qoverd*hz22-w*gz*gz
+                sz=-qoverd*sz; gz=-qoverd*gz
             end if
-            score(1:q)=score(1:q)+zero_score*z(i,:)
-            if (zero_nb) then
-                azscore=log1p_small(az*lambda)/az-lambda/(1.0_dp+az*lambda)
-                if (iy==0) then
-                    score(q+1)=score(q+1)+azscore
-                else
-                    score(q+1)=score(q+1)-qoverdz*azscore
+            row(1:q)=sz*z(i,:)
+            if (zero_nb) row(q+1)=gz
+            if (present(information)) then
+                do j=1,q
+                    information(1:q,j)=information(1:q,j)-hz11*z(i,j)*z(i,:)
+                end do
+                if (zero_nb) then
+                    information(1:q,q+1)=information(1:q,q+1)-hz12*z(i,:)
+                    information(q+1,q+1)=information(q+1,q+1)-hz22
                 end if
             end if
-            if (iy==0) then
-                if (present(score_obs)) score_obs(i,:)=score-previous_score
-                if (present(ll_obs)) ll_obs(i)=ll-previous_ll
-                cycle
+            if (iy>0) then
+                mu=exp(etac(i))
+                call base_terms(iy,mu,alpha,p,li,sc,gc,hc11,hc12,hc22)
+                call base_terms(0,mu,alpha,p,li0,se0,sg0,h011,h012,h022)
+                d=-expm1_small(li0); qoverd=exp(li0)/d; w=qoverd/d
+                lli=lli+li-log_one_minus_exp_neg(-li0)
+                row(ibeta:ibeta+k-1)=(sc+qoverd*se0)*x(i,:)
+                if (count_nb) row(icount)=gc+qoverd*sg0
+                if (present(information)) then
+                    hc11=hc11+qoverd*h011+w*se0*se0
+                    hc12=hc12+qoverd*h012+w*se0*sg0
+                    hc22=hc22+qoverd*h022+w*sg0*sg0
+                    do j=1,k
+                        information(ibeta:ibeta+k-1,ibeta+j-1)= &
+                            information(ibeta:ibeta+k-1,ibeta+j-1)-hc11*x(i,j)*x(i,:)
+                    end do
+                    if (count_nb) then
+                        information(ibeta:ibeta+k-1,icount)=information(ibeta:ibeta+k-1,icount)-hc12*x(i,:)
+                        information(icount,icount)=information(icount,icount)-hc22
+                    end if
+                end if
             end if
-            mu=exp(etac(i))
-            logp0=base_logp0(mu,alpha)
-            d=-expm1_small(logp0)
-            qoverd=exp(logp0)/d
-            ll=ll+base_logpmf(iy,mu,alpha)-log(d)
-            if (alpha==0.0_dp) then
-                base_score=real(iy,dp)-mu
-            else
-                base_score=(real(iy,dp)-mu)/(1.0_dp+alpha*mu)
-            end if
-            score(ibeta:ibeta+k-1)=score(ibeta:ibeta+k-1) &
-                +(base_score-qoverd*mu/(1.0_dp+alpha*mu))*x(i,:)
-            if (model=='hnb2') then
-                logscale=log1p_small(alpha*mu)
-                recip=0.0_dp
-                do j=0,iy-1
-                    recip=recip+1.0_dp/(r+real(j,dp))
-                end do
-                score_alpha=r*(logscale-recip+(real(iy,dp)-mu)/(r+mu))
-                alpha_trunc=r*logscale-mu/(1.0_dp+alpha*mu)
-                score(icount)=score(icount)+score_alpha+qoverd*alpha_trunc
-            end if
-            if (present(score_obs)) score_obs(i,:)=score-previous_score
-            if (present(ll_obs)) ll_obs(i)=ll-previous_ll
+            ll=ll+lli; score=score+row
+            if (present(score_obs)) score_obs(i,:)=row
+            if (present(ll_obs)) ll_obs(i)=lli
         end do
+        if (present(information)) then
+            if (zero_nb) information(q+1,1:q)=information(1:q,q+1)
+            if (count_nb) information(icount,ibeta:ibeta+k-1)=information(ibeta:ibeta+k-1,icount)
+            if (.not.all(ieee_is_finite(information))) return
+        end if
         valid=ieee_is_finite(ll) .and. all(ieee_is_finite(score))
     end subroutine hurdle_loglike_score
-    subroutine optimize_hurdle(y,x,z,off,model,zero_nb,theta,maxit,tol,iterations,gradnorm,success)
+    subroutine optimize_hurdle(y,x,z,off,model,zero_power,theta,maxit,tol,iterations,gradnorm,success)
         !! Damped BFGS minimization of negative hurdle log likelihood.
         real(dp), intent(in) :: y(:)             !! counts
         real(dp), intent(in) :: x(:,:)           !! count design
         real(dp), intent(in) :: z(:,:)           !! hurdle design
         real(dp), intent(in) :: off(:)           !! offset vector
         character(len=*), intent(in) :: model   !! hurdle variant
-        logical, intent(in) :: zero_nb          !! NB2 zero-process likelihood option
+        integer, intent(in) :: zero_power          !! NB-P zero-process likelihood option
         real(dp), intent(inout) :: theta(:)      !! starting/final internal parameters
         integer, intent(in) :: maxit            !! optimizer step limit
         real(dp), intent(in) :: tol              !! infinity-norm gradient tolerance
@@ -682,7 +755,7 @@ contains
         hinv=unit
         success=.false.
         iterations=0
-        call hurdle_loglike_score(y,x,z,off,model,zero_nb,theta,ll,score,valid)
+        call hurdle_loglike_score(y,x,z,off,model,zero_power,theta,ll,score,valid)
         if (.not. valid) then
             gradnorm=huge(1.0_dp)
             return
@@ -694,6 +767,8 @@ contains
                 success=.true.
                 return
             end if
+            ! Let the analytical Newton refinement finish near a stationary point.
+            if (maxit>=30 .and. gradnorm<=1.0e-3_dp) return
             direction=-matmul(hinv,g)
             derivative=dot_product(g,direction)
             if (derivative>=-1.0e-13_dp*max(1.0_dp,dot_product(g,g))) then
@@ -705,7 +780,7 @@ contains
             accepted=.false.
             do trial_index=1,60
                 trial=theta+step*direction
-                call hurdle_loglike_score(y,x,z,off,model,zero_nb,trial,newll,new_score,trial_valid)
+                call hurdle_loglike_score(y,x,z,off,model,zero_power,trial,newll,new_score,trial_valid)
                 if (trial_valid) then
                     if (-newll<=-ll+1.0e-4_dp*step*derivative) then
                         accepted=.true.
@@ -743,15 +818,15 @@ contains
         gradnorm=maxval(abs(g))
         if (gradnorm<=tol) success=.true.
     end subroutine optimize_hurdle
-    subroutine polish_hurdle(y,x,z,off,model,zero_nb,theta,tol,gradnorm,success)
-        !! Newton polishing with a numerical Hessian and monotone line search.
+    subroutine polish_hurdle(y,x,z,off,model,zero_power,theta,tol,gradnorm,success)
+        !! Newton polishing with the analytical Hessian and monotone line search.
         !! This resolves tiny BFGS steps while avoiding false nonconvergence.
         real(dp), intent(in) :: y(:)             !! observed counts
         real(dp), intent(in) :: x(:,:)           !! count design
         real(dp), intent(in) :: z(:,:)           !! zero design
         real(dp), intent(in) :: off(:)           !! offsets
         character(len=*), intent(in) :: model   !! hurdle variant
-        logical, intent(in) :: zero_nb          !! NB2 zero-process likelihood option
+        integer, intent(in) :: zero_power          !! NB-P zero-process likelihood option
         real(dp), intent(inout) :: theta(:)      !! updated internal coefficients
         real(dp), intent(in) :: tol              !! score tolerance
         real(dp), intent(out) :: gradnorm        !! score infinity norm
@@ -763,20 +838,20 @@ contains
         allocate(cov(size(theta),size(theta)))
         success=.false.
         do it=1,10
-            call hurdle_loglike_score(y,x,z,off,model,zero_nb,theta,ll,score,valid)
+            call hurdle_loglike_score(y,x,z,off,model,zero_power,theta,ll,score,valid)
             if (.not. valid) return
             gradnorm=maxval(abs(score))
             if (gradnorm<=tol) then
                 success=.true.
                 return
             end if
-            call hurdle_covariance(y,x,z,off,model,zero_nb,theta,cov,info)
+            call hurdle_covariance(y,x,z,off,model,zero_power,theta,cov,info)
             if (info/=linalg_status_success) return
             stepvec=matmul(cov,score)
             step=1.0_dp
             do j=1,30
                 trial=theta+step*stepvec
-                call hurdle_loglike_score(y,x,z,off,model,zero_nb,trial,newll,other_score,valid_trial)
+                call hurdle_loglike_score(y,x,z,off,model,zero_power,trial,newll,other_score,valid_trial)
                 if (valid_trial) then
                     if (newll>=ll-1.0e-10_dp) exit
                 end if
@@ -785,40 +860,31 @@ contains
             if (j>30) return
             theta=trial
         end do
-        call hurdle_loglike_score(y,x,z,off,model,zero_nb,theta,ll,score,valid)
+        call hurdle_loglike_score(y,x,z,off,model,zero_power,theta,ll,score,valid)
         if (valid) gradnorm=maxval(abs(score))
         success=valid .and. gradnorm<=tol
     end subroutine polish_hurdle
-    subroutine hurdle_covariance(y,x,z,off,model,zero_nb,theta,cov,status)
-        !! Numerical observed Hessian of analytic scores, symmetric Cholesky inversion.
+    subroutine hurdle_covariance(y,x,z,off,model,zero_power,theta,cov,status)
+        !! Analytical observed Hessian, symmetric Cholesky inversion.
         real(dp), intent(in) :: y(:)             !! observed counts
         real(dp), intent(in) :: x(:,:)           !! count design
         real(dp), intent(in) :: z(:,:)           !! hurdle design
         real(dp), intent(in) :: off(:)           !! offsets
         character(len=*), intent(in) :: model   !! hurdle variant
-        logical, intent(in) :: zero_nb          !! NB2 zero-process likelihood option
+        integer, intent(in) :: zero_power          !! NB-P zero-process likelihood option
         real(dp), intent(in) :: theta(:)         !! fitted internal parameters
         real(dp), intent(out) :: cov(:,:)        !! inverse Hessian
         integer, intent(out) :: status           !! 0 on success
-        real(dp), allocatable :: plus(:),minus(:),sp(:),sm(:),hessian(:,:), &
+        real(dp), allocatable :: score(:),hessian(:,:), &
             lower(:,:),e(:),intermediate(:),solution(:)
-        real(dp) :: h,logp,logm
+        real(dp) :: ll
         integer :: m,i,j
-        logical :: validp,validm
+        logical :: valid
         m=size(theta)
-        allocate(plus(m),minus(m),hessian(m,m),lower(m,m),e(m),intermediate(m),solution(m))
+        allocate(lower(m,m),e(m),intermediate(m),solution(m))
         status=-1
-        do j=1,m
-            h=1.0e-5_dp*max(1.0_dp,abs(theta(j)))
-            plus=theta
-            minus=theta
-            plus(j)=plus(j)+h
-            minus(j)=minus(j)-h
-            call hurdle_loglike_score(y,x,z,off,model,zero_nb,plus,logp,sp,validp)
-            call hurdle_loglike_score(y,x,z,off,model,zero_nb,minus,logm,sm,validm)
-            if (.not. validp .or. .not. validm) return
-            hessian(:,j)=-(sp-sm)/(2.0_dp*h)
-        end do
+        call hurdle_loglike_score(y,x,z,off,model,zero_power,theta,ll,score,valid,information=hessian)
+        if (.not.valid) return
         hessian=0.5_dp*(hessian+transpose(hessian))
         call cholesky_lower(hessian,lower,status)
         if (status/=linalg_status_success) return
@@ -896,6 +962,22 @@ contains
         mu=exp(etac)
         lambda=exp(etaz)
     end subroutine hurdle_components
+    pure integer function count_power(self) result(p)
+        !! Preserve legacy result objects initialized by setting model and alpha.
+        class(hurdle_results), intent(in) :: self
+        p=0
+        if (self%model=='hnb1') p=1
+        if (self%model=='hnb2') p=2
+    end function count_power
+    pure integer function gate_power(self) result(p)
+        !! Older NB2 result objects may not have an explicit zero-power field.
+        class(hurdle_results), intent(in) :: self
+        p=0
+        if (self%zero_dist=='negbin') then
+            p=2
+            if (self%pzero==1) p=1
+        end if
+    end function gate_power
     function hurdle_predict(self,new_exog,new_exog_zero,offset,exposure) result(pred)
         !! Unconditional expected count E[Y].
         class(hurdle_results), intent(in) :: self        !! fitted model
@@ -905,7 +987,7 @@ contains
         real(dp), optional, intent(in) :: exposure(:)   !! exposure
         real(dp), allocatable :: pred(:),mu(:),lambda(:)
         call hurdle_components(self,new_exog,new_exog_zero,offset,exposure,mu,lambda)
-        pred=hurdle_mean_vector(lambda,mu,self%alpha,self%alpha_zero)
+        pred=hurdle_mean_vector(lambda,mu,self%alpha,self%alpha_zero,count_power(self),gate_power(self))
     end function hurdle_predict
     function hurdle_predict_main(self,new_exog,new_exog_zero,offset,exposure) result(pred)
         !! Base count-model mu, NOT zero-truncated conditional mean.
@@ -936,10 +1018,10 @@ contains
         real(dp), optional, intent(in) :: exposure(:)
         real(dp), allocatable :: pred(:),mu(:),lambda(:)
         call hurdle_components(self,new_exog,new_exog_zero,offset,exposure,mu,lambda)
-        pred=exp(base_logp0(lambda,self%alpha_zero))
+        pred=exp(base_logp0(lambda,self%alpha_zero,gate_power(self)))
     end function hurdle_predict_prob_zero
     function hurdle_variance(self,new_exog,new_exog_zero,offset,exposure) result(pred)
-        !! Var[Y] from the unconditional second moment of truncated Poisson/NB2.
+        !! Var[Y] from the unconditional second moment of truncated Poisson/NB-P.
         class(hurdle_results), intent(in) :: self
         real(dp), intent(in) :: new_exog(:,:)
         real(dp), optional, intent(in) :: new_exog_zero(:,:)
@@ -947,39 +1029,43 @@ contains
         real(dp), optional, intent(in) :: exposure(:)
         real(dp), allocatable :: pred(:),mu(:),lambda(:),p(:),mean(:),d(:)
         call hurdle_components(self,new_exog,new_exog_zero,offset,exposure,mu,lambda)
-        p=nonzero_probability(lambda,self%alpha_zero)
-        d=-expm1_small(base_logp0(mu,self%alpha))
+        p=nonzero_probability(lambda,self%alpha_zero,gate_power(self))
+        d=-expm1_small(base_logp0(mu,self%alpha,count_power(self)))
         mean=p*mu/d
-        pred=p*(mu+(1.0_dp+self%alpha)*mu**2)/d-mean**2
+        pred=p*(mu+mu**2+self%alpha*mu**count_power(self))/d-mean**2
         pred=max(0.0_dp,pred)
     end function hurdle_variance
-    pure elemental real(dp) function hurdle_logpmf_one(count,mu,lambda,alpha,alpha_zero) result(out)
+    pure elemental real(dp) function hurdle_logpmf_one(count,mu,lambda,alpha,alpha_zero,p,pzero) result(out)
         !! Hurdle PMF: P0=base P0(lambda,alpha_zero); positive counts truncated at 0.
         integer, intent(in) :: count      !! negative values return -infinity
         real(dp), intent(in) :: mu        !! main base mean
         real(dp), intent(in) :: lambda    !! censored zero-model mean
-        real(dp), intent(in) :: alpha_zero !! zero-process NB2 alpha or 0
-        real(dp), intent(in) :: alpha     !! main NB2 alpha or 0
+        real(dp), intent(in) :: alpha_zero !! zero-process NB-P alpha or 0
+        real(dp), intent(in) :: alpha     !! main NB-P alpha or 0
+        integer, intent(in) :: p
+        integer, intent(in) :: pzero
         out=ieee_value(0.0_dp,ieee_negative_inf)
         if (count<0) return
         if (count==0) then
-            out=base_logp0(lambda,alpha_zero)
+            out=base_logp0(lambda,alpha_zero,pzero)
         else
-            out=log_one_minus_exp_neg(-base_logp0(lambda,alpha_zero))+base_logpmf(count,mu,alpha) &
-                -log_one_minus_exp_neg(-base_logp0(mu,alpha))
+            out=log_one_minus_exp_neg(-base_logp0(lambda,alpha_zero,pzero))+base_logpmf(count,mu,alpha,p) &
+                -log_one_minus_exp_neg(-base_logp0(mu,alpha,p))
         end if
     end function hurdle_logpmf_one
-    pure elemental real(dp) function hurdle_cdf_one(count,mu,lambda,alpha,alpha_zero) result(out)
+    pure elemental real(dp) function hurdle_cdf_one(count,mu,lambda,alpha,alpha_zero,p,pzero) result(out)
         !! Inclusive unconditional count CDF, with zero-truncated main distribution.
         integer, intent(in) :: count      !! inclusive upper bound
         real(dp), intent(in) :: mu        !! count main mean
         real(dp), intent(in) :: lambda    !! zero model underlying mean
-        real(dp), intent(in) :: alpha     !! main NB2 dispersion or zero
-        real(dp), intent(in) :: alpha_zero !! zero-process NB2 dispersion or zero
-        real(dp) :: fbase,p0,positive_cdf,beta_p
+        real(dp), intent(in) :: alpha     !! main NB-P dispersion or zero
+        real(dp), intent(in) :: alpha_zero !! zero-process NB-P dispersion or zero
+        integer, intent(in) :: p
+        integer, intent(in) :: pzero
+        real(dp) :: fbase,p0,positive_cdf,beta_p,r
         out=0.0_dp
         if (count<0) return
-        p0=exp(base_logp0(lambda,alpha_zero))
+        p0=exp(base_logp0(lambda,alpha_zero,pzero))
         if (count==0) then
             out=p0
             return
@@ -987,11 +1073,12 @@ contains
         if (alpha==0.0_dp) then
             fbase=gammaincc(real(count,dp)+1.0_dp,mu)
         else
-            beta_p=1.0_dp/(1.0_dp+alpha*mu)
-            fbase=betainc(1.0_dp/alpha,real(count,dp)+1.0_dp,beta_p)
+            r=mu**(2-p)/alpha
+            beta_p=1.0_dp/(1.0_dp+mu/r)
+            fbase=betainc(r,real(count,dp)+1.0_dp,beta_p)
         end if
-        positive_cdf=(fbase-exp(base_logp0(mu,alpha)))/ &
-            (-expm1_small(base_logp0(mu,alpha)))
+        positive_cdf=(fbase-exp(base_logp0(mu,alpha,p)))/ &
+            (-expm1_small(base_logp0(mu,alpha,p)))
         out=max(0.0_dp,min(1.0_dp,p0+(1.0_dp-p0)*positive_cdf))
     end function hurdle_cdf_one
     function hurdle_logpmf(self,counts,new_exog,new_exog_zero,offset,exposure) result(logp)
@@ -1008,7 +1095,7 @@ contains
         call hurdle_components(self,new_exog,new_exog_zero,offset,exposure,mu,lambda)
         allocate(logp(size(counts)))
         do i=1,size(counts)
-            logp(i)=hurdle_logpmf_one(counts(i),mu(i),lambda(i),self%alpha,self%alpha_zero)
+            logp(i)=hurdle_logpmf_one(counts(i),mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self))
         end do
     end function hurdle_logpmf
     function hurdle_pmf(self,counts,new_exog,new_exog_zero,offset,exposure) result(p)
@@ -1036,7 +1123,7 @@ contains
         call hurdle_components(self,new_exog,new_exog_zero,offset,exposure,mu,lambda)
         allocate(p(size(counts)))
         do i=1,size(counts)
-            p(i)=hurdle_cdf_one(counts(i),mu(i),lambda(i),self%alpha,self%alpha_zero)
+            p(i)=hurdle_cdf_one(counts(i),mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self))
         end do
     end function hurdle_cdf
     function hurdle_predict_prob(self,new_exog,max_count,new_exog_zero,offset,exposure) result(p)
@@ -1054,7 +1141,7 @@ contains
         allocate(p(size(mu),max_count+1))
         do j=0,max_count
             do i=1,size(mu)
-                p(i,j+1)=exp(hurdle_logpmf_one(j,mu(i),lambda(i),self%alpha,self%alpha_zero))
+                p(i,j+1)=exp(hurdle_logpmf_one(j,mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self)))
             end do
         end do
     end function hurdle_predict_prob
@@ -1102,15 +1189,15 @@ contains
             pj=self%params(j)
             h=1.0e-5_dp*max(1.0_dp,abs(pj))
             ! Reported dispersion parameters are positive, not their internal logs.
-            if (self%model=='hnb2' .and. j==m) h=min(h,0.4_dp*pj)
+            if (count_power(self)>0 .and. j==m) h=min(h,0.4_dp*pj)
             if (self%zero_dist=='negbin' .and. j==self%n_zero+1) h=min(h,0.4_dp*pj)
             pert=self
             pert%params(j)=pj+h
-            if (self%model=='hnb2' .and. j==m) pert%alpha=pert%params(j)
+            if (count_power(self)>0 .and. j==m) pert%alpha=pert%params(j)
             if (self%zero_dist=='negbin' .and. j==self%n_zero+1) pert%alpha_zero=pert%params(j)
             plus=hurdle_marginal_point(pert,new_exog,new_exog_zero,offset,exposure)
             pert%params(j)=pj-h
-            if (self%model=='hnb2' .and. j==m) pert%alpha=pert%params(j)
+            if (count_power(self)>0 .and. j==m) pert%alpha=pert%params(j)
             if (self%zero_dist=='negbin' .and. j==self%n_zero+1) pert%alpha_zero=pert%params(j)
             minus=hurdle_marginal_point(pert,new_exog,new_exog_zero,offset,exposure)
             jc(:,:,j)=(plus%dmean_dx_count-minus%dmean_dx_count)/(2.0_dp*h)
@@ -1138,14 +1225,14 @@ contains
         ibeta=nz+1
         if (self%zero_dist=='negbin') ibeta=ibeta+1
         allocate(eff%dmean_dx_count(n,k),eff%dmean_dx_gate(n,nz))
-        q=exp(base_logp0(mu,self%alpha))
-        d=-expm1_small(base_logp0(mu,self%alpha))
-        p=nonzero_probability(lambda,self%alpha_zero)
+        q=exp(base_logp0(mu,self%alpha,count_power(self)))
+        d=-expm1_small(base_logp0(mu,self%alpha,count_power(self)))
+        p=nonzero_probability(lambda,self%alpha_zero,gate_power(self))
         tmean=mu/d
         eff%mean=p*tmean
-        eff%dmean_deta_count=eff%mean*(1.0_dp-q*mu/((1.0_dp+self%alpha*mu)*d))
-        eff%dmean_deta_gate=lambda*exp(base_logp0(lambda,self%alpha_zero))*tmean/ &
-            (1.0_dp+self%alpha_zero*lambda)
+        eff%dmean_deta_count=eff%mean*(1.0_dp+q*zero_eta_score(mu,self%alpha,count_power(self))/d)
+        eff%dmean_deta_gate=-zero_eta_score(lambda,self%alpha_zero,gate_power(self))* &
+            exp(base_logp0(lambda,self%alpha_zero,gate_power(self)))*tmean
         do j=1,k
             eff%dmean_dx_count(:,j)=eff%dmean_deta_count*self%params(ibeta+j-1)
         end do
@@ -1216,22 +1303,22 @@ contains
         end if
         allocate(out%pearson_resid(n),out%logpmf(n),out%prob_zero(n),out%pit_lower(n),out%pit_upper(n))
         if (present(uniforms)) allocate(out%quantile_resid(n))
-        p=nonzero_probability(lambda,self%alpha_zero)
-        d=-expm1_small(base_logp0(mu,self%alpha))
+        p=nonzero_probability(lambda,self%alpha_zero,gate_power(self))
+        d=-expm1_small(base_logp0(mu,self%alpha,count_power(self)))
         mean=p*mu/d
-        v=p*(mu+(1.0_dp+self%alpha)*mu**2)/d-mean**2
+        v=p*(mu+mu**2+self%alpha*mu**count_power(self))/d-mean**2
         if (any(v<=0.0_dp) .or. .not. all(ieee_is_finite(v))) then
             out%message='Invalid fitted variances'
             return
         end if
         out%pearson_resid=(y-mean)/sqrt(v)
-        out%prob_zero=exp(-lambda)
+        out%prob_zero=exp(base_logp0(lambda,self%alpha_zero,gate_power(self)))
         do i=1,n
             k=int(y(i))
-            out%logpmf(i)=hurdle_logpmf_one(k,mu(i),lambda(i),self%alpha,self%alpha_zero)
-            low=hurdle_cdf_one(k-1,mu(i),lambda(i),self%alpha,self%alpha_zero)
+            out%logpmf(i)=hurdle_logpmf_one(k,mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self))
+            low=hurdle_cdf_one(k-1,mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self))
             out%pit_lower(i)=low
-            out%pit_upper(i)=hurdle_cdf_one(k,mu(i),lambda(i),self%alpha,self%alpha_zero)
+            out%pit_upper(i)=hurdle_cdf_one(k,mu(i),lambda(i),self%alpha,self%alpha_zero,count_power(self),gate_power(self))
             if (present(uniforms)) then
                 pit=low+uniforms(i)*exp(out%logpmf(i))
                 pit=max(tiny(1.0_dp),min(1.0_dp-epsilon(1.0_dp)/2.0_dp,pit))
@@ -1332,19 +1419,20 @@ contains
         end if
         zero_nb=self%zero_dist=='negbin'
         log_dispersion=(zero_nb .and. parameter_index==q+1) .or. &
-            (self%model=='hnb2' .and. parameter_index==p)
+            (count_power(self)>0 .and. parameter_index==p)
         if (log_dispersion) then
             if (target<=0.0_dp) then
-                boot%message='restricted_wild_bootstrap: NB2 alpha null must be positive'
+                boot%message='restricted_wild_bootstrap: NB-P alpha null must be positive'
                 return
             end if
             target=log(target)
         end if
         initial=self%params
         if (zero_nb) initial(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') initial(p)=log(self%alpha)
+        if (count_power(self)>0) initial(p)=log(self%alpha)
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2'),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(20,0,count_power(self)==1)+merge(40,0, &
+                gate_power(self)==1),dp), &
                 real(merge(1,0,zero_nb),dp),real(size(self%bootstrap_x,1),dp), &
                 real(size(self%bootstrap_x,2),dp),real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1363,7 +1451,7 @@ contains
         if (allocated(boot%restricted_params)) then
             if (zero_nb .and. parameter_index/=q+1) &
                 boot%restricted_params(q+1)=exp(boot%restricted_params(q+1))
-            if (self%model=='hnb2' .and. parameter_index/=p) &
+            if (count_power(self)>0 .and. parameter_index/=p) &
                 boot%restricted_params(p)=exp(boot%restricted_params(p))
         end if
     contains
@@ -1375,7 +1463,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! n by p analytic scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! observation log likelihoods
             call hurdle_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid,score_obs,ll_obs)
         end subroutine likelihood
     end function hurdle_restricted_wild_bootstrap
     function hurdle_restricted_wild_confidence_set(self,parameter_index,null_grid, &
@@ -1416,12 +1504,13 @@ contains
         end if
         zero_nb=self%zero_dist=='negbin'
         log_dispersion=(zero_nb .and. parameter_index==q+1) .or. &
-            (self%model=='hnb2' .and. parameter_index==p)
+            (count_power(self)>0 .and. parameter_index==p)
         initial=self%params
         if (zero_nb) initial(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') initial(p)=log(self%alpha)
+        if (count_power(self)>0) initial(p)=log(self%alpha)
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2'),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(20,0,count_power(self)==1)+merge(40,0, &
+                gate_power(self)==1),dp), &
                 real(merge(1,0,zero_nb),dp),real(size(self%bootstrap_x,1),dp), &
                 real(size(self%bootstrap_x,2),dp),real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1447,7 +1536,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! individual scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! individual log likelihood
             call hurdle_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid,score_obs,ll_obs)
         end subroutine likelihood
     end function hurdle_restricted_wild_confidence_set
 
@@ -1489,7 +1578,7 @@ contains
         end if
         zero_nb=self%zero_dist=='negbin'
         log_dispersion=(zero_nb .and. parameter_index==q+1) .or. &
-            (self%model=='hnb2' .and. parameter_index==p)
+            (count_power(self)>0 .and. parameter_index==p)
         if (log_dispersion) then
             if (target<=0.0_dp) then
                 boot%message='parametric_lr_bootstrap: dispersion null must be positive'
@@ -1499,14 +1588,15 @@ contains
         end if
         initial=self%params
         if (zero_nb) initial(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') initial(p)=log(self%alpha)
+        if (count_power(self)>0) initial(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             boot%message='Checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2')+merge(2,0,zero_nb),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(2,0,zero_nb)+merge(20,0, &
+                count_power(self)==1)+merge(40,0,gate_power(self)==1),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1526,7 +1616,7 @@ contains
         if (allocated(boot%restricted_params)) then
             if (zero_nb .and. parameter_index/=q+1) &
                 boot%restricted_params(q+1)=exp(boot%restricted_params(q+1))
-            if (self%model=='hnb2' .and. parameter_index/=p) &
+            if (count_power(self)>0 .and. parameter_index/=p) &
                 boot%restricted_params(p)=exp(boot%restricted_params(p))
         end if
     contains
@@ -1537,7 +1627,7 @@ contains
             real(dp), allocatable, intent(out) :: score(:) !! analytic likelihood score
             logical, intent(out) :: valid               !! objective and score finite
             call hurdle_loglike_score(y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid)
         end subroutine likelihood
         subroutine simulate(theta,rng,y,valid)
             real(dp), intent(in) :: theta(:)            !! null parameters, internal scale
@@ -1545,7 +1635,7 @@ contains
             real(dp), allocatable, intent(out) :: y(:)  !! synthetic counts
             logical, intent(out) :: valid               !! true if count simulation worked
             call count_simulate_model(theta,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,rng,y,valid)
+                self%bootstrap_offset,self%model,zero_nb,rng,y,valid,pzero=gate_power(self))
         end subroutine simulate
     end function hurdle_parametric_lr_bootstrap
 
@@ -1591,16 +1681,17 @@ contains
         end if
         zero_nb=self%zero_dist=='negbin'
         log_dispersion=(zero_nb .and. parameter_index==q+1) .or. &
-            (self%model=='hnb2' .and. parameter_index==p)
+            (count_power(self)>0 .and. parameter_index==p)
         initial=self%params
         if (zero_nb) initial(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') initial(p)=log(self%alpha)
+        if (count_power(self)>0) initial(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. present(resume_checkpoint)) then
             ci%message='CI checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2')+merge(2,0,zero_nb),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(2,0,zero_nb)+merge(20,0, &
+                count_power(self)==1)+merge(40,0,gate_power(self)==1),dp), &
                 real(size(self%bootstrap_x,1),dp),real(size(self%bootstrap_x,2),dp), &
                 real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1629,7 +1720,7 @@ contains
             real(dp), allocatable, intent(out) :: score(:) !! gradient of log likelihood
             logical, intent(out) :: valid                  !! likelihood and gradient finite
             call hurdle_loglike_score(y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid)
         end subroutine likelihood
         subroutine simulate(theta,rng,y,valid)
             real(dp), intent(in) :: theta(:)               !! restricted internal coefficients
@@ -1637,7 +1728,7 @@ contains
             real(dp), allocatable, intent(out) :: y(:)     !! synthetic count response
             logical, intent(out) :: valid                  !! sample generation success
             call count_simulate_model(theta,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,rng,y,valid)
+                self%bootstrap_offset,self%model,zero_nb,rng,y,valid,pzero=gate_power(self))
         end subroutine simulate
     end function hurdle_parametric_lr_confidence_set
     function hurdle_joint_wald_test(self,restriction,target) result(test)
@@ -1690,26 +1781,27 @@ contains
         zero_nb=(self%zero_dist=='negbin')
         if (zero_nb) then
             if (any(abs(restriction(:,q+1))>1.0e-14_dp)) then
-                test%message='Joint wild bootstrap: zero-process NB2 alpha restriction not supported'
+                test%message='Joint wild bootstrap: zero-process NB-P alpha restriction not supported'
                 return
             end if
         end if
-        if (self%model=='hnb2') then
+        if (count_power(self)>0) then
             if (any(abs(restriction(:,p))>1.0e-14_dp)) then
-                test%message='Joint wild bootstrap: count-process NB2 alpha restriction not supported'
+                test%message='Joint wild bootstrap: count-process NB-P alpha restriction not supported'
                 return
             end if
         end if
         start=self%params
         if (zero_nb) start(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') start(p)=log(self%alpha)
+        if (count_power(self)>0) start(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             test%message='Joint bootstrap checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2'),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(20,0,count_power(self)==1)+merge(40,0, &
+                gate_power(self)==1),dp), &
                 real(merge(1,0,zero_nb),dp),real(size(self%bootstrap_x,1),dp), &
                 real(size(self%bootstrap_x,2),dp),real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1725,7 +1817,7 @@ contains
         end if
         if (allocated(test%restricted_params)) then
             if (zero_nb) test%restricted_params(q+1)=exp(test%restricted_params(q+1))
-            if (self%model=='hnb2') test%restricted_params(p)=exp(test%restricted_params(p))
+            if (count_power(self)>0) test%restricted_params(p)=exp(test%restricted_params(p))
         end if
     contains
         subroutine likelihood(theta,ll,score,valid,score_obs,ll_obs)
@@ -1736,7 +1828,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! n by p scores
             real(dp), allocatable, optional, intent(out) :: ll_obs(:)      !! n contributions
             call hurdle_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid,score_obs,ll_obs)
         end subroutine likelihood
     end function hurdle_joint_restricted_wild_bootstrap
 
@@ -1783,26 +1875,27 @@ contains
         zero_nb=(self%zero_dist=='negbin')
         if (zero_nb) then
             if (any(abs(restriction(:,q+1))>1.0e-14_dp)) then
-                region%message='Joint confidence region: zero-process NB2 alpha unsupported'
+                region%message='Joint confidence region: zero-process NB-P alpha unsupported'
                 return
             end if
         end if
-        if (self%model=='hnb2') then
+        if (count_power(self)>0) then
             if (any(abs(restriction(:,p))>1.0e-14_dp)) then
-                region%message='Joint confidence region: count-process NB2 alpha unsupported'
+                region%message='Joint confidence region: count-process NB-P alpha unsupported'
                 return
             end if
         end if
         start=self%params
         if (zero_nb) start(q+1)=log(self%alpha_zero)
-        if (self%model=='hnb2') start(p)=log(self%alpha)
+        if (count_power(self)>0) start(p)=log(self%alpha)
         if (.not.present(checkpoint_file) .and. &
             (present(resume_checkpoint) .or. present(checkpoint_every))) then
             region%message='Joint region checkpoint options require checkpoint_file'
             return
         end if
         if (present(checkpoint_file)) then
-            cache_context=[real(merge(4,3,self%model=='hnb2'),dp), &
+            cache_context=[real(merge(4,3,count_power(self)>0)+merge(20,0,count_power(self)==1)+merge(40,0, &
+                gate_power(self)==1),dp), &
                 real(merge(1,0,zero_nb),dp),real(size(self%bootstrap_x,1),dp), &
                 real(size(self%bootstrap_x,2),dp),real(size(self%bootstrap_gate,2),dp), &
                 reshape(self%bootstrap_x,[size(self%bootstrap_x)]), &
@@ -1831,7 +1924,7 @@ contains
             real(dp), allocatable, optional, intent(out) :: score_obs(:,:) !! per-row score
             real(dp), allocatable, optional, intent(out) :: ll_obs(:) !! per-row log likelihood
             call hurdle_loglike_score(self%bootstrap_y,self%bootstrap_x,self%bootstrap_gate, &
-                self%bootstrap_offset,self%model,zero_nb,theta,ll,score,valid,score_obs,ll_obs)
+                self%bootstrap_offset,self%model,gate_power(self),theta,ll,score,valid,score_obs,ll_obs)
         end subroutine likelihood
     end function hurdle_joint_wild_confidence_region
 end module statsmodels_hurdle
