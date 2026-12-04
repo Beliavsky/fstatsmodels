@@ -70,8 +70,8 @@ program test_glm_negative_binomial
             if (invalid%status==0) error stop 'Negative alpha accepted'
             invalid=glm_negative_binomial_log(y,x,alpha,exposure=-expo)
             if (invalid%status==0) error stop 'Negative exposure accepted'
-            invalid=glm_negative_binomial_log(y,x,alpha,freq_weights=freq+0.4_dp)
-            if (invalid%status==0) error stop 'Fractional frequency weights accepted'
+            invalid=glm_negative_binomial_log(y,x,alpha,freq_weights=-freq)
+            if (invalid%status==0) error stop 'Negative frequency weights accepted'
             invalid=glm_negative_binomial_log(y,x,alpha,offset=off(1:n-1))
             if (invalid%status==0) error stop 'Mismatched offsets accepted'
         end if

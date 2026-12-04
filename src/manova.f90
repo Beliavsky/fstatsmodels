@@ -2,12 +2,15 @@
 ! Multivariate linear hypothesis tests corresponding to statsmodels MANOVA.mv_test.
 module statsmodels_manova
     use, intrinsic :: iso_fortran_env, only : real64
-    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan, ieee_positive_inf
+    use scifort_linalg, only: linalg_status_success
+    use scifort_linalg_svd, only: svd
+    use scifort_math, only: log1p_safe, expm1_safe
     implicit none
     private
     integer, parameter :: dp=real64
     integer, parameter :: max_cf_iter=400
-    public :: manova_fit, manova_mv_test, manova_results
+    public :: manova_fit, manova_mv_test, manova_results, manova_from_fit
 
     type :: manova_results
         real(dp), allocatable :: params(:,:)       !! least-squares coefficient matrix (p,k)
@@ -20,6 +23,8 @@ module statsmodels_manova
         real(dp) :: df_den(4)=0.0_dp                !! approximate F denominator dof
         real(dp) :: fvalue(4)=0.0_dp                !! approximate F statistics
         real(dp) :: pvalue(4)=1.0_dp                !! upper-tail F probabilities
+        real(dp), allocatable :: contrast_l(:,:), transform_m(:,:), constant_c(:,:)
+        integer :: coefficient_index=0            !! 1-based index in default per-column tests
         integer :: df_resid=0                     !! residual degrees of freedom
         integer :: n_restrictions=0               !! rows of L
         integer :: n_responses=0                  !! columns of M
@@ -116,6 +121,10 @@ contains
             res%eigenvalues(j)=max(0.0_dp,min(1.0_dp-10.0_dp*epsilon(1.0_dp),res%eigenvalues(j)))
         end do
         res%params=beta
+        res%contrast_l=l
+        res%transform_m=resp
+        allocate(res%constant_c(q,nm)); res%constant_c=0.0_dp
+        if (present(c)) res%constant_c=c
         res%df_resid=n-p
         res%n_restrictions=q
         res%n_responses=nm
@@ -135,66 +144,183 @@ contains
         res=manova_fit(y,x,l,m,c)
     end function manova_mv_test
 
-    subroutine multivariate_stats(res)
-        type(manova_results), intent(inout) :: res !! eigenvalues, degrees of freedom, and test output
-        real(dp) :: p,q,v,s,m,n,t,r,u,df1,df2,b,c,lambda,vstat,ustat,roy
-        integer :: i
+    function manova_from_fit(beta,inv_xtx,residual_sscp,df_resid,l,m,c) result(res)
+        !! Test L B M = C from saved least-squares sufficient statistics.
+        real(dp), intent(in) :: beta(:,:), inv_xtx(:,:), residual_sscp(:,:), l(:,:)
+        integer, intent(in) :: df_resid
+        real(dp), intent(in), optional :: m(:,:), c(:,:)
+        type(manova_results) :: res
+        real(dp), allocatable :: resp(:,:), target(:,:), tmat(:,:), z(:,:), a(:,:), &
+            lower(:,:), sd(:), u(:,:), singular(:), vt(:,:), roots(:)
+        integer :: p,k,q,nm,i,j,r,info
+        logical :: ok
+        p=size(beta,1); k=size(beta,2); q=size(l,1); nm=k
+        res%message='Invalid fitted MANOVA dimensions or residual degrees of freedom'
+        if (p<1.or.k<1.or.q<1.or.q>p.or.df_resid<1.or.size(l,2)/=p) return
+        if (any(shape(inv_xtx)/=[p,p]).or.any(shape(residual_sscp)/=[k,k])) return
+        if (present(m)) then
+            nm=size(m,2)
+            if (size(m,1)/=k.or.nm<1.or.nm>k) return
+        end if
+        if (df_resid<nm) then
+            res%message='Insufficient residual degrees of freedom for response contrast'
+            return
+        end if
+        if (present(c)) then
+            if (any(shape(c)/=[q,nm])) return
+        end if
+        res%message='Nonfinite fitted statistics or contrasts'
+        if (.not.all(ieee_is_finite(beta)).or..not.all(ieee_is_finite(inv_xtx)).or. &
+            .not.all(ieee_is_finite(residual_sscp)).or..not.all(ieee_is_finite(l))) return
+        if (present(m)) then
+            if (.not.all(ieee_is_finite(m))) return
+        end if
+        if (present(c)) then
+            if (.not.all(ieee_is_finite(c))) return
+        end if
+        allocate(resp(k,nm),res%constant_c(q,nm))
+        resp=0.0_dp; res%constant_c=0.0_dp
+        if (present(m)) then
+            resp=m
+        else
+            do i=1,k
+                resp(i,i)=1.0_dp
+            end do
+        end if
+        if (present(c)) res%constant_c=c
+        res%contrast_l=l; res%transform_m=resp
+        target=matmul(matmul(l,beta),resp)-res%constant_c
+        tmat=matmul(l,matmul(inv_xtx,transpose(l)))
+        res%e=matmul(transpose(resp),matmul(residual_sscp,resp))
+        res%message='Nonrepresentable hypothesis or covariance'
+        if (.not.all(ieee_is_finite(target)).or..not.all(ieee_is_finite(tmat)).or. &
+            .not.all(ieee_is_finite(res%e))) return
+        ! Equilibrate each contrast covariance before Cholesky.
+        res%message='Coefficient contrast covariance is singular or not positive definite'
+        call scaled_cholesky(tmat,lower,sd,ok)
+        if (.not.ok) return
+        do i=1,q
+            target(i,:)=target(i,:)/sd(i)
+        end do
+        z=matmul(lower_inverse(lower),target)
+        res%h=matmul(transpose(z),z)
+        res%message='Nonrepresentable hypothesis SSCP'
+        if (.not.all(ieee_is_finite(res%h))) return
+        res%message='Transformed residual SSCP is singular or not positive definite'
+        call scaled_cholesky(res%e,lower,sd,ok)
+        if (.not.ok) return
+        do j=1,nm
+            z(:,j)=z(:,j)/sd(j)
+        end do
+        a=matmul(z,transpose(lower_inverse(lower)))
+        res%message='Nonrepresentable whitened contrast'
+        if (.not.all(ieee_is_finite(a))) return
+        ! Singular values squared are the H/E roots, avoiding cancellation
+        ! near unit eigenvalues of (H+E)^(-1) H.
+        r=min(q,nm)
+        allocate(u(q,r),singular(r),vt(r,nm),roots(r),res%eigenvalues(nm))
+        call svd(a,u,singular,vt,info)
+        res%message='MANOVA contrast SVD did not converge or roots overflowed'
+        if (info/=linalg_status_success) return
+        if (any(singular>sqrt(huge(1.0_dp)/real(r,dp)))) return
+        roots=singular**2
+        res%eigenvalues=0.0_dp
+        do i=1,r
+            res%eigenvalues(nm-i+1)=roots(i)/(1.0_dp+roots(i))
+        end do
+        res%params=beta; res%residual_sscp=residual_sscp; res%df_resid=df_resid
+        res%n_restrictions=q; res%n_responses=nm
+        call multivariate_stats(res,roots)
+        res%status=0; res%message='Converged'
+    end function manova_from_fit
+
+    subroutine scaled_cholesky(a,lower,sd,ok)
+        real(dp), intent(in) :: a(:,:)
+        real(dp), allocatable, intent(out) :: lower(:,:), sd(:)
+        logical, intent(out) :: ok
+        real(dp), allocatable :: b(:,:)
+        integer :: i,j,n
+        n=size(a,1); ok=.false.
+        allocate(sd(n),b(n,n))
+        do i=1,n
+            if (a(i,i)<=0.0_dp) return
+            sd(i)=sqrt(a(i,i))
+        end do
+        do j=1,n
+            do i=1,n
+                b(i,j)=(a(i,j)/sd(i))/sd(j)
+            end do
+        end do
+        if (.not.all(ieee_is_finite(b))) return
+        if (maxval(abs(b-transpose(b)))>1.0e-10_dp) return
+        call cholesky_lower(0.5_dp*(b+transpose(b)),lower,ok)
+    end subroutine scaled_cholesky
+
+    subroutine multivariate_stats(res,roots)
+        type(manova_results), intent(inout) :: res
+        real(dp), intent(in), optional :: roots(:) !! H/E roots from whitened SVD
+        real(dp), allocatable :: ev(:)
+        real(dp) :: p,q,v,s,m,n,t,r,u,df1,df2,b,c,loglambda,vstat,ustat,roy,gap,expo
         p=real(res%n_responses,dp)
         q=real(res%n_restrictions,dp)
         v=real(res%df_resid,dp)
         s=min(p,q)
         m=(abs(p-q)-1.0_dp)/2.0_dp
         n=(v-p-1.0_dp)/2.0_dp
-        res%statistic(1)=product(1.0_dp-res%eigenvalues)
-        res%statistic(2)=sum(res%eigenvalues)
-        ustat=0.0_dp
-        do i=1,size(res%eigenvalues)
-            ustat=ustat+res%eigenvalues(i)/(1.0_dp-res%eigenvalues(i))
-        end do
-        res%statistic(3)=ustat
-        res%statistic(4)=maxval(res%eigenvalues)/(1.0_dp-maxval(res%eigenvalues))
+        if (present(roots)) then
+            ev=roots
+            gap=sum(1.0_dp/(1.0_dp+ev))
+        else
+            ev=res%eigenvalues/(1.0_dp-res%eigenvalues)
+            gap=s-sum(res%eigenvalues)
+        end if
+        loglambda=-sum(log1p_safe(ev))
+        res%statistic(1)=exp(loglambda)
+        vstat=sum(ev/(1.0_dp+ev)); res%statistic(2)=vstat
+        ustat=sum(ev); res%statistic(3)=ustat
+        roy=maxval(ev); res%statistic(4)=roy
         r=v-(p-q+1.0_dp)/2.0_dp
         u=(p*q-2.0_dp)/4.0_dp
+        t=1.0_dp
         if (p*p+q*q-5.0_dp>0.0_dp) then
             t=sqrt(max(0.0_dp,(p*p*q*q-4.0_dp)/(p*p+q*q-5.0_dp)))
-        else
-            t=1.0_dp
         end if
         if (t<=0.0_dp) t=1.0_dp
         df1=p*q; df2=r*t-2.0_dp*u
-        lambda=max(tiny(1.0_dp),res%statistic(1))**(1.0_dp/t)
-        call store(1,df1,df2,(1.0_dp-lambda)/lambda*df2/df1)
-        vstat=res%statistic(2)
+        expo=-loglambda/t
+        if (expo>log(huge(1.0_dp))) then
+            call store(1,df1,df2,ieee_value(0.0_dp,ieee_positive_inf))
+        else
+            call store(1,df1,df2,expm1_safe(expo)*(df2/df1))
+        end if
         df1=s*(2.0_dp*m+s+1.0_dp)
         df2=s*(2.0_dp*n+s+1.0_dp)
-        call store(2,df1,df2,df2/df1*vstat/max(tiny(1.0_dp),s-vstat))
-        if (n>0.0_dp .and. abs(n-1.0_dp)>1.0e-12_dp) then
-            b=(p+2.0_dp*n)*(q+2.0_dp*n)/(2.0_dp*(2.0_dp*n+1.0_dp)*(n-1.0_dp))
+        call store(2,df1,df2,(df2/df1)*vstat/max(tiny(1.0_dp),gap))
+        if (n>0.0_dp) then
+            ! Equivalent to upstream, including the removable n=1 singularity.
+            b=p*q+2.0_dp*n*(p+q+1.0_dp)+2.0_dp
             df1=p*q
-            df2=4.0_dp+(p*q+2.0_dp)/(b-1.0_dp)
+            df2=4.0_dp+(p*q+2.0_dp)*2.0_dp*(2.0_dp*n+1.0_dp)*(n-1.0_dp)/b
             c=(df2-2.0_dp)/(2.0_dp*n)
-            call store(3,df1,df2,df2/df1*ustat/c)
+            call store(3,df1,df2,(df2/df1/c)*ustat)
         else
             df1=s*(2.0_dp*m+s+1.0_dp)
             df2=s*(s*n+1.0_dp)
-            call store(3,df1,df2,df2/df1/s*ustat)
+            call store(3,df1,df2,(df2/df1/s)*ustat)
         end if
-        roy=res%statistic(4)
         r=max(p,q)
-        df1=r
-        df2=v-r+q
-        call store(4,df1,df2,df2/df1*roy)
+        df1=r; df2=v-r+q
+        call store(4,df1,df2,(df2/df1)*roy)
     contains
         subroutine store(idx,an,ad,fstat)
-            integer, intent(in) :: idx       !! statistic index (1:4)
-            real(dp), intent(in) :: an        !! numerator degrees of freedom
-            real(dp), intent(in) :: ad        !! denominator degrees of freedom
-            real(dp), intent(in) :: fstat     !! approximate F test statistic
-            res%df_num(idx)=an
-            res%df_den(idx)=ad
-            res%fvalue(idx)=fstat
-            if (an>0.0_dp .and. ad>0.0_dp) then
+            integer, intent(in) :: idx
+            real(dp), intent(in) :: an,ad,fstat
+            res%df_num(idx)=an; res%df_den(idx)=ad; res%fvalue(idx)=fstat
+            if (an>0.0_dp.and.ad>0.0_dp) then
                 res%pvalue(idx)=f_upper_tail(max(0.0_dp,fstat),an,ad)
+            else if (present(roots)) then
+                res%fvalue(idx)=ieee_value(0.0_dp,ieee_quiet_nan)
+                res%pvalue(idx)=ieee_value(0.0_dp,ieee_quiet_nan)
             else
                 res%pvalue(idx)=1.0_dp
             end if
@@ -344,7 +470,7 @@ contains
             p=1.0_dp
             return
         end if
-        z=d2/(d2+d1*f)
+        z=(d2/d1)/(d2/d1+f)
         p=regularized_beta(0.5_dp*d2,0.5_dp*d1,z)
     end function f_upper_tail
 

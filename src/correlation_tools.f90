@@ -18,13 +18,14 @@ module statsmodels_correlation_tools
     type :: correlation_repair_results
         real(dp), allocatable :: matrix(:,:)        !! repaired correlation/covariance
         real(dp), allocatable :: correlation(:,:)   !! covariance repair: intermediate correlation
-        real(dp), allocatable :: standard_deviation(:) !! original marginal standard deviations
+        real(dp), allocatable :: standard_deviation(:) !! marginal standard deviations (after optional floor)
         real(dp) :: min_eigenvalue = 0.0_dp         !! minimum eigenvalue of output
         real(dp) :: frobenius_change = 0.0_dp       !! ||repaired - original||_F
         real(dp) :: ridge_added = 0.0_dp           !! diagonal shift for ridge procedure
         integer :: iterations = 0                  !! number of projection iterations
         integer :: status = 1                      !! 0 success; 2 iteration limit; 1 invalid
         character(len=180) :: message = 'Not computed'
+        integer :: n_diagonal_raised = 0           !! variances raised by cov_nearest min_diag
     end type correlation_repair_results
 
     type :: thresholded_correlation_results
@@ -313,57 +314,110 @@ contains
         end if
     end function corr_nearest
 
-    function cov_nearest(cov, method, threshold, n_fact) result(res)
-        !! Preserve variances by projecting the corresponding correlation matrix.
-        real(dp), intent(in) :: cov(:,:)               !! symmetric covariance with positive diagonal
+    function cov_nearest(cov, method, threshold, n_fact, min_diag) result(res)
+        !! Project a correlation matrix, retaining variances except for an
+        !! optional positive lower bound (statsmodels 0.15+ min_diag).
+        real(dp), intent(in) :: cov(:,:)               !! symmetric covariance
         character(len=*), intent(in), optional :: method !! 'clipped' (default) or 'nearest'
         real(dp), intent(in), optional :: threshold     !! eigenvalue floor on correlation
         integer, intent(in), optional :: n_fact        !! iteration scale for nearest
+        real(dp), intent(in), optional :: min_diag      !! strictly positive variance floor
         type(correlation_repair_results) :: res, rcor
-        real(dp), allocatable :: c(:,:)
-        real(dp) :: floor_value, eigen(size(cov,1)), vec(size(cov,1),size(cov,1))
+        real(dp), allocatable :: c(:,:), variances(:)
+        real(dp) :: floor_value, eigen(size(cov,1)), vec(size(cov,1),size(cov,1)), mag
         character(len=:), allocatable :: mode
         logical :: ok
-        integer :: n, j
+        integer :: n, i, j
 
-        call check_symmetric(cov,res%status,res%message,.false.,.true.)
+        call check_symmetric(cov,res%status,res%message,.false.,.not.present(min_diag))
         if (res%status /= 0) return
         n = size(cov,1)
-        allocate(c(n,n),res%standard_deviation(n))
-        res%standard_deviation = sqrt([(cov(j,j),j=1,n)])
-        do j = 1,n
-            c(:,j) = cov(:,j)/res%standard_deviation(:)/res%standard_deviation(j)
-        end do
+        res%status = 1
+        if (present(min_diag)) then
+            res%message = 'min_diag must be finite and strictly positive'
+            if (.not. ieee_is_finite(min_diag)) return
+            if (min_diag <= 0.0_dp) return
+        end if
         mode = 'clipped'
         if (present(method)) mode = trim(adjustl(method))
+        if (mode /= 'clipped' .and. mode /= 'nearest') then
+            res%message = 'Unknown method; use clipped or nearest'
+            return
+        end if
         floor_value = 1.0e-15_dp
         if (present(threshold)) floor_value = threshold
+        res%message = 'Threshold must be finite and nonnegative'
+        if (.not. ieee_is_finite(floor_value)) return
+        if (floor_value < 0.0_dp) return
+        if (mode == 'nearest' .and. present(n_fact)) then
+            res%message = 'n_fact must be strictly positive and not overflow iteration limit'
+            if (n_fact <= 0 .or. n_fact > huge(n)/n) return
+        end if
+        allocate(c(n,n),variances(n),res%standard_deviation(n))
+        variances = [(cov(j,j),j=1,n)]
+        if (present(min_diag)) then
+            res%n_diagonal_raised = count(variances < min_diag)
+            variances = max(variances,min_diag)
+        end if
+        res%standard_deviation = sqrt(variances)
+        if (present(min_diag)) then
+            ! Normalize using the larger standard deviation first to reduce
+            ! overflow risk with very unequal scales. The diagonal is exact.
+            do j = 1,n
+                c(j,j) = 1.0_dp
+                do i = 1,j-1
+                    c(i,j) = cov(i,j)/max(res%standard_deviation(i),res%standard_deviation(j)) &
+                        /min(res%standard_deviation(i),res%standard_deviation(j))
+                    c(j,i) = cov(j,i)/max(res%standard_deviation(i),res%standard_deviation(j)) &
+                        /min(res%standard_deviation(i),res%standard_deviation(j))
+                end do
+            end do
+        else
+            do j = 1,n
+                c(:,j) = cov(:,j)/res%standard_deviation(:)/res%standard_deviation(j)
+            end do
+        end if
+        res%message = 'Covariance normalization is not finite'
+        if (.not. all(ieee_is_finite(c))) return
         select case (mode)
         case ('clipped')
             rcor = corr_clipped(c,threshold=floor_value)
         case ('nearest')
-            if (present(n_fact)) then
-                rcor = corr_nearest(c,threshold=floor_value,n_fact=n_fact)
-            else
-                rcor = corr_nearest(c,threshold=floor_value)
-            end if
-        case default
-            res%status = 1
-            res%message = 'Unknown method; use clipped or nearest'
-            return
+            rcor = corr_nearest(c,threshold=floor_value,n_fact=n_fact)
         end select
         res%status = rcor%status
         res%message = rcor%message
+        if (res%status /= 0 .and. res%status /= 2) return
         if (.not. allocated(rcor%matrix)) return
         res%correlation = rcor%matrix
         allocate(res%matrix(n,n))
         do j = 1,n
             res%matrix(:,j) = rcor%matrix(:,j)*res%standard_deviation(:)*res%standard_deviation(j)
         end do
+        if (present(min_diag)) then
+            ! Restore requested marginal variances exactly, avoiding a
+            ! roundoff-sized violation of the lower bound.
+            do j = 1,n
+                res%matrix(j,j) = variances(j)
+                res%correlation(j,j) = 1.0_dp
+            end do
+        end if
+        if (.not. all(ieee_is_finite(res%matrix))) then
+            res%status = 1
+            res%message = 'Repaired covariance is not finite'
+            return
+        end if
         res%iterations = rcor%iterations
-        res%frobenius_change = sqrt(sum((res%matrix-cov)**2))
-        call symmetric_eigen(res%matrix,eigen,vec,ok)
-        if (ok) res%min_eigenvalue = minval(eigen)
+        res%frobenius_change = norm2(reshape(res%matrix-cov,[n*n]))
+        ! Scale the diagnostic eigensystem independently of covariance units.
+        mag = maxval(abs(res%matrix))
+        if (mag > 0.0_dp) then
+            call symmetric_eigen(res%matrix/mag,eigen,vec,ok)
+            if (ok) res%min_eigenvalue = minval(eigen)*mag
+        end if
+        if (res%n_diagonal_raised > 0 .and. res%status == 0) then
+            res%message = 'OK; variances below min_diag raised'
+        end if
     end function cov_nearest
 
     function cov_ridge_regularize(cov, eigenvalue_floor) result(res)

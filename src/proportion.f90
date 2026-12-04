@@ -16,6 +16,8 @@ module statsmodels_proportion
     real(dp), parameter :: sqrt2 = 1.414213562373095048801688724209698_dp
     real(dp), parameter :: tiny_prob = 1.0e-14_dp
     integer, parameter :: max_binomial_power_n = 100000000
+    ! SciPy binomtest includes probabilities within a relative 1e-7 of the observed mass.
+    real(dp), parameter :: binom_log_tie = 9.99999950000003333333e-8_dp
 
     type, public :: proportion_chisquare_result
         integer :: status = 1
@@ -101,7 +103,15 @@ module statsmodels_proportion
 
     public :: proportion_confint, proportion_ztest, proportions_ztest, proportions_ztost
     public :: proportion_ztost, binom_test, binom_tost, proportion_effectsize
+    public :: samplesize_confint_proportion
     public :: test_proportions_2indep, confint_proportions_2indep, tost_proportions_2indep
+    public :: confint_proportions_paired
+
+    interface confint_proportions_paired
+        module procedure confint_proportions_paired_int
+        module procedure confint_proportions_paired_int64
+        module procedure confint_proportions_paired_real
+    end interface
     public :: multinomial_proportions_confint, multinomial_interval_result
 
     type, public :: multinomial_interval_result
@@ -538,29 +548,37 @@ contains
         end if
     end function
 
-    pure real(dp) function beta_ppf(p,a,b) result(v)
-        real(dp), intent(in) :: p      !! Lower-tail probability
-        real(dp), intent(in) :: a      !! Positive beta shape
-        real(dp), intent(in) :: b      !! Positive beta shape
-        real(dp) :: lo,hi,mid
+    pure real(dp) function beta_ppf(p,a,b,upper_tail) result(v)
+        !! Invert the requested beta tail directly, avoiding loss of tiny alpha.
+        real(dp), intent(in) :: p
+        real(dp), intent(in) :: a
+        real(dp), intent(in) :: b
+        logical, intent(in), optional :: upper_tail
+        real(dp) :: lo,hi,mid,pl,pu,lp,lu,target
+        logical :: upper
         integer :: k
-        if (p<=0.0_dp) then
+        upper=.false.; if (present(upper_tail)) upper=upper_tail
+        target=p
+        if (target>0.5_dp) then
+            target=1.0_dp-target; upper=.not.upper
+        end if
+        if (target<=0.0_dp) then
             v=0.0_dp
-            return
-        else if (p>=1.0_dp) then
-            v=1.0_dp
+            if (upper) v=1.0_dp
             return
         end if
         lo=0.0_dp; hi=1.0_dp
-        do k=1,85
-            mid=0.5_dp*(lo+hi)
-            if (beta_cdf(mid,a,b)<p) then
+        do k=1,1100
+            mid=lo+0.5_dp*(hi-lo)
+            if (mid<=lo .or. mid>=hi) exit
+            call incomplete_beta_xy(a,b,mid,1.0_dp-mid,pl,pu,lp,lu)
+            if ((upper .and. pu>target) .or. (.not.upper .and. pl<target)) then
                 lo=mid
             else
                 hi=mid
             end if
         end do
-        v=0.5_dp*(lo+hi)
+        v=lo+0.5_dp*(hi-lo)
     end function
 
     pure real(dp) function binom_cdf(c,n,p) result(v)
@@ -579,24 +597,197 @@ contains
         call binomial_tails(c,n,p,cdf,v,lcdf,lsf)
     end function binom_sf
 
-    pure real(dp) function binom_pmf_log(c,n,p) result(v)
-        integer, intent(in) :: c       !! Count of successes
-        integer, intent(in) :: n       !! Trials
-        real(dp), intent(in) :: p      !! Probability of success
-        if ((p==0.0_dp .and. c>0) .or. (p==1.0_dp .and. c<n)) then
-            v=-huge(1.0_dp)
-        else if (p==0.0_dp .or. p==1.0_dp) then
-            v=0.0_dp
+    pure real(dp) function binom_pmf_log(c,n,p,q) result(v)
+        integer, intent(in) :: c,n
+        real(dp), intent(in) :: p,q
+        real(dp) :: lp,lq
+        if (p==0.0_dp) then
+            v=negative_infinity(0.0_dp)
+            if (c==0) v=0.0_dp
+        else if (q==0.0_dp) then
+            v=negative_infinity(0.0_dp)
+            if (c==n) v=0.0_dp
         else
-            v=log_gamma(real(n+1,dp))-log_gamma(real(c+1,dp))- &
-                log_gamma(real(n-c+1,dp))+real(c,dp)*log(p)+real(n-c,dp)*log(1.0_dp-p)
+            ! Use both complementary coordinates, including when one rounds to 1.
+            lp=log(p); lq=log(q)
+            if (q<0.5_dp) lp=log1p_safe(-q)
+            if (p<0.5_dp) lq=log1p_safe(-p)
+            if (c==0) then
+                v=real(n,dp)*lq
+            else if (c==n) then
+                v=real(n,dp)*lp
+            else
+                ! C(n,c) = n / (c (n-c) B(c,n-c)). The kernel avoids large
+                ! cancellation in log-gamma differences for large samples.
+                v=log_beta_kernel(real(c,dp),real(n-c,dp),p,q) + &
+                    log(real(n,dp))-log(real(c,dp))-log(real(n-c,dp))
+            end if
         end if
-    end function
+    end function binom_pmf_log
+
+    pure subroutine binom_logit_pair(z,p,q)
+        real(dp), intent(in) :: z
+        real(dp), intent(out) :: p,q
+        real(dp) :: r
+        if (z<=0.0_dp) then
+            r=exp(z); p=r/(1.0_dp+r); q=1.0_dp/(1.0_dp+r)
+        else
+            r=exp(-z); q=r/(1.0_dp+r); p=1.0_dp/(1.0_dp+r)
+        end if
+    end subroutine binom_logit_pair
+
+    pure real(dp) function binom_log_add(a,b) result(v)
+        real(dp), intent(in) :: a,b
+        real(dp) :: m
+        m=max(a,b)
+        v=m
+        if (ieee_is_finite(m)) v=m+log1p_safe(exp(min(a,b)-m))
+    end function binom_log_add
+
+    pure integer function binom_opposite_cutoff(c,n,p,q) result(j)
+        !! For a count at or above a mode, find the lower probability-ordered tail.
+        !! If the modal probability qualifies, all outcomes qualify (j=c-1).
+        integer, intent(in) :: c,n
+        real(dp), intent(in) :: p,q
+        integer :: lo,hi,mid,mode
+        real(dp) :: ref
+        j=-1
+        if (c==0) return
+        if (q<0.5_dp) then
+            ! Avoid converting n+1 to a default integer, or losing the small q.
+            mode=n-int(max(0_int64,ceiling((real(n,dp)+1.0_dp)*q,kind=int64)-1_int64))
+        else
+            mode=int((real(n,dp)+1.0_dp)*p)
+        end if
+        mode=max(0,min(n,mode))
+        ref=binom_pmf_log(c,n,p,q)+binom_log_tie
+        if (binom_pmf_log(mode,n,p,q)<=ref) then
+            j=c-1; return
+        end if
+        lo=-1; hi=min(c,mode)
+        do while (int(hi,int64)-int(lo,int64)>1_int64)
+            mid=int((int(lo,int64)+int(hi,int64))/2_int64)
+            if (binom_pmf_log(mid,n,p,q)<=ref) then
+                lo=mid
+            else
+                hi=mid
+            end if
+        end do
+        j=lo
+    end function binom_opposite_cutoff
+
+    pure real(dp) function binom_ordered_logtail(c,n,j,p,q) result(v)
+        !! Fixed probability-ordering segment: P(X>=c) + P(X<=j).
+        integer, intent(in) :: c,n,j
+        real(dp), intent(in) :: p,q
+        real(dp) :: f,s,lf,ls,upper
+        if (j>=c-1 .or. c==0) then
+            v=0.0_dp; return
+        end if
+        call binomial_tails(c-1,n,p,f,s,lf,ls,q)
+        upper=ls
+        call binomial_tails(j,n,p,f,s,lf,ls,q)
+        v=min(0.0_dp,binom_log_add(upper,lf))
+    end function binom_ordered_logtail
+
+    pure real(dp) function binom_two_sided(c,n,p) result(v)
+        integer, intent(in) :: c,n
+        real(dp), intent(in) :: p
+        integer :: j,k
+        real(dp) :: a,b
+        if (p==0.0_dp .or. p==1.0_dp) then
+            v=0.0_dp
+            if ((p==0.0_dp.and.c==0) .or. (p==1.0_dp.and.c==n)) v=1.0_dp
+            return
+        end if
+        if (real(c,dp)>=real(n,dp)*p) then
+            k=c; a=p; b=1.0_dp-p
+        else
+            k=n-c; a=1.0_dp-p; b=p
+        end if
+        j=binom_opposite_cutoff(k,n,a,b)
+        v=exp(binom_ordered_logtail(k,n,j,a,b))
+    end function binom_two_sided
+
+    pure real(dp) function binom_ordered_bound(c,n,alpha,complement) result(bound)
+        !! Find the *first* accepted parameter below the sample proportion.
+        !! This gives the outer bound of the inverted confidence set, including
+        !! disconnected acceptance islands. Work in log odds to resolve tiny tails.
+        integer, intent(in) :: c,n
+        real(dp), intent(in) :: alpha
+        logical, intent(in) :: complement
+        real(dp) :: z,lo,hi,mid,peak,stopz,p,q,lp,la,ref,cut,pr
+        integer :: i,j
+        if (c==0) then
+            bound=0.0_dp
+            if (complement) bound=1.0_dp
+            return
+        end if
+        la=log(alpha)
+        if (c==n) then
+            peak=log(real(n,dp))+40.0_dp
+        else
+            peak=log(real(c,dp))-log(real(n-c,dp))
+        end if
+        ! Outside this bracket, (n+1)*P(X=c) bounds the entire ordered tail
+        ! (up to the tie tolerance), and the observed mass increases up to c/n.
+        lo=-max(750.0_dp,abs(la)+log(real(n,dp))+10.0_dp); hi=peak
+        do i=1,90
+            mid=lo+0.5_dp*(hi-lo)
+            if (mid<=lo .or. mid>=hi) exit
+            call binom_logit_pair(mid,p,q)
+            lp=binom_pmf_log(c,n,p,q)+log(real(n,dp)+1.0_dp)+binom_log_tie
+            if (lp<la-log(2.0_dp)) then
+                lo=mid
+            else
+                hi=mid
+            end if
+        end do
+        z=lo
+        call binom_logit_pair(z,p,q)
+        j=binom_opposite_cutoff(c,n,p,q)
+        ! The lower cutoff increases one count at a time. Between ties the
+        ! derivative of the fixed-tail sum changes sign at most once, from
+        ! negative to positive: there can be no interior maximum. Checking
+        ! both endpoint limits therefore cannot skip an accepted island.
+        do
+            if (j>=c-1) exit
+            ref=binom_pmf_log(c,n,p,q)
+            cut=binom_pmf_log(j+1,n,p,q)-ref-binom_log_tie
+            stopz=min(peak,z+max(0.0_dp,cut/real(c-j-1,dp)))
+            if (.not.ieee_is_finite(stopz)) stopz=peak
+            call binom_logit_pair(stopz,p,q)
+            pr=binom_ordered_logtail(c,n,j,p,q)
+            if (pr>=la) then
+                lo=z; hi=stopz
+                do i=1,90
+                    mid=lo+0.5_dp*(hi-lo)
+                    if (mid<=lo .or. mid>=hi) exit
+                    call binom_logit_pair(mid,p,q)
+                    if (binom_ordered_logtail(c,n,j,p,q)>=la) then
+                        hi=mid
+                    else
+                        lo=mid
+                    end if
+                end do
+                z=lo
+                exit
+            end if
+            z=stopz
+            j=j+1
+            if (binom_ordered_logtail(c,n,j,p,q)>=la .or. z>=peak) exit
+        end do
+        ! Round towards the rejected side, also at discontinuous tie boundaries.
+        z=z-16.0_dp*epsilon(z)*max(1.0_dp,abs(z))
+        call binom_logit_pair(z,p,q)
+        bound=p
+        if (complement) bound=q
+    end function binom_ordered_bound
 
     ! Exact equal-tail regions and equivalence-test power.  Use the existing
     ! SciFort incomplete-beta kernel with both complementary coordinates,
     ! so that p much smaller than machine epsilon is not rounded away.
-    pure subroutine binomial_tails(k,n,p,cdf,sf,lcdf,lsf)
+    pure subroutine binomial_tails(k,n,p,cdf,sf,lcdf,lsf,q_in)
         integer, intent(in) :: k
         integer, intent(in) :: n
         real(dp), intent(in) :: p
@@ -604,22 +795,30 @@ contains
         real(dp), intent(out) :: sf
         real(dp), intent(out) :: lcdf
         real(dp), intent(out) :: lsf
-        if (k<0 .or. (p==1.0_dp .and. k<n)) then
+        real(dp), intent(in), optional :: q_in
+        real(dp) :: q,lp,lq
+        q=1.0_dp-p
+        if (present(q_in)) q=q_in
+        if (k<0 .or. (q==0.0_dp .and. k<n)) then
             cdf=0.0_dp; sf=1.0_dp; lcdf=negative_infinity(0.0_dp); lsf=0.0_dp
         else if (k>=n .or. p==0.0_dp) then
             cdf=1.0_dp; sf=0.0_dp; lcdf=0.0_dp; lsf=negative_infinity(0.0_dp)
         else if (k==0) then
-            lcdf=real(n,dp)*log1p_safe(-p)
+            lq=log(q)
+            if (p<0.5_dp) lq=log1p_safe(-p)
+            lcdf=real(n,dp)*lq
             cdf=exp(lcdf); sf=-expm1_safe(lcdf)
             lsf=log1p_safe(-cdf)
             if (sf<0.5_dp .and. sf>0.0_dp) lsf=log(sf)
         else if (k==n-1) then
-            lsf=real(n,dp)*log(p)
+            lp=log(p)
+            if (q<0.5_dp) lp=log1p_safe(-q)
+            lsf=real(n,dp)*lp
             sf=exp(lsf); cdf=-expm1_safe(lsf)
             lcdf=log1p_safe(-sf)
             if (cdf<0.5_dp .and. cdf>0.0_dp) lcdf=log(cdf)
         else
-            call incomplete_beta_xy(real(k,dp)+1.0_dp,real(n-k,dp),p,1.0_dp-p,sf,cdf,lsf,lcdf)
+            call incomplete_beta_xy(real(k,dp)+1.0_dp,real(n-k,dp),p,q,sf,cdf,lsf,lcdf)
             cdf=max(0.0_dp,min(1.0_dp,cdf)); sf=max(0.0_dp,min(1.0_dp,sf))
         end if
     end subroutine binomial_tails
@@ -928,8 +1127,7 @@ contains
         character(len=*), intent(in), optional :: alternative !! two-sided, larger, smaller
         type(proportion_test_result) :: res
         character(len=16) :: alt
-        real(dp) :: p,ref,term,sum_prob
-        integer :: j
+        real(dp) :: p
         if (.not.valid_count(count,nobs)) then
             res%message='Invalid binomial count or sample size'; return
         end if
@@ -944,27 +1142,22 @@ contains
         case('smaller','s')
             res%pvalue=binom_cdf(count,nobs,p)
         case('two-sided','2s')
-            ref=binom_pmf_log(count,nobs,p)
-            sum_prob=0.0_dp
-            do j=0,nobs
-                term=binom_pmf_log(j,nobs,p)
-                if (term<=ref+1.0e-7_dp) sum_prob=sum_prob+exp(term)
-            end do
-            res%pvalue=min(1.0_dp,sum_prob)
+            res%pvalue=binom_two_sided(count,nobs,p)
         case default
             res%message='Unknown alternative'; return
         end select
         res%status=0; res%message='OK'
     end function
 
-    function proportion_confint(count,nobs,alpha,method) result(ci)
+    function proportion_confint(count,nobs,alpha,method,alternative) result(ci)
         integer, intent(in) :: count              !! Successes [0,nobs]
         integer, intent(in) :: nobs               !! Trials, positive
         real(dp), intent(in), optional :: alpha   !! Tail mass (0,1), default 0.05
-        character(len=*), intent(in), optional :: method !! normal/wilson/agresti_coull/beta/jeffreys
+        character(len=*), intent(in), optional :: method !! normal/wilson/agresti_coull/beta/jeffreys/binom_test
+        character(len=*), intent(in), optional :: alternative !! larger: upper bound; smaller: lower bound
         type(proportion_interval_result) :: ci
         real(dp) :: aa,p,z,z2,denom,center,dist,nc,pc
-        character(len=32) :: m
+        character(len=32) :: m,alt
         if (.not.valid_count(count,nobs)) then
             ci%message='Invalid successes or sample size'; return
         end if
@@ -973,8 +1166,30 @@ contains
             ci%message='Alpha must be in (0,1)'; return
         end if
         m='normal'; if (present(method)) m=method
+        alt='two-sided'; if (present(alternative)) alt=alternative
+        select case(alt)
+        case('two-sided')
+            aa=0.5_dp*aa
+        case('larger','smaller')
+            ! One-sided alpha is already the tail probability.
+        case default
+            ci%message='Unknown alternative'; return
+        end select
+        if (m=='binom_test') then
+            if (alt=='two-sided') then
+                ! Restore the full test size, not the central interval tail size.
+                aa=0.05_dp; if (present(alpha)) aa=alpha
+                ci%lower=binom_ordered_bound(count,nobs,aa,.false.)
+                ci%upper=binom_ordered_bound(nobs-count,nobs,aa,.true.)
+                ci%status=0; ci%message='OK'; return
+            end if
+            m='beta'
+        end if
+        if (aa<=0.0_dp) then
+            ci%message='Alpha is below representable tail probability'; return
+        end if
         p=real(count,dp)/real(nobs,dp)
-        z=normal_isf(0.5_dp*aa); z2=z*z
+        z=accurate_normal_isf(aa); z2=z*z
         select case(trim(m))
         case('normal')
             dist=z*sqrt(p*(1.0_dp-p)/real(nobs,dp))
@@ -993,16 +1208,161 @@ contains
         case('beta','clopper-pearson')
             ci%lower=0.0_dp
             ci%upper=1.0_dp
-            if (count>0) ci%lower=beta_ppf(0.5_dp*aa,real(count,dp),real(nobs-count+1,dp))
-            if (count<nobs) ci%upper=beta_ppf(1.0_dp-0.5_dp*aa,real(count+1,dp),real(nobs-count,dp))
+            if (count>0) ci%lower=beta_ppf(aa,real(count,dp),real(nobs-count,dp)+1.0_dp)
+            if (count<nobs) ci%upper=beta_ppf(aa,real(count,dp)+1.0_dp,real(nobs-count,dp),upper_tail=.true.)
         case('jeffreys','jeff')
-            ci%lower=beta_ppf(0.5_dp*aa,real(count,dp)+0.5_dp,real(nobs-count,dp)+0.5_dp)
-            ci%upper=beta_ppf(1.0_dp-0.5_dp*aa,real(count,dp)+0.5_dp,real(nobs-count,dp)+0.5_dp)
+            ci%lower=beta_ppf(aa,real(count,dp)+0.5_dp,real(nobs-count,dp)+0.5_dp)
+            ci%upper=beta_ppf(aa,real(count,dp)+0.5_dp,real(nobs-count,dp)+0.5_dp,upper_tail=.true.)
         case default
             ci%message='Unknown confidence-interval method'; return
         end select
+        ! Upstream names refer to the excluded tail.
+        ci%lower=max(0.0_dp,min(1.0_dp,ci%lower))
+        ci%upper=max(0.0_dp,min(1.0_dp,ci%upper))
+        if (alt=='larger') ci%lower=0.0_dp
+        if (alt=='smaller') ci%upper=1.0_dp
         ci%status=0; ci%message='OK'
     end function
+
+    function confint_proportions_paired_int(table, method, alpha) result(ci)
+        integer, intent(in) :: table(:,:)
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        type(proportion_interval_result) :: ci
+        ci = confint_proportions_paired_real(real(table,dp), method, alpha)
+    end function confint_proportions_paired_int
+
+    function confint_proportions_paired_int64(table, method, alpha) result(ci)
+        integer(int64), intent(in) :: table(:,:)
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        type(proportion_interval_result) :: ci
+        ci = confint_proportions_paired_real(real(table,dp), method, alpha)
+    end function confint_proportions_paired_int64
+
+    function confint_proportions_paired_real(table, method, alpha) result(ci)
+        !! Newcombe (1998) method 10 or method 1 (Wald), paired risk difference.
+        !! Rows = first classification, columns = second, success comes first.
+        !! Upstream statsmodels.stats.proportion.confint_proportions_paired.
+        real(dp), intent(in) :: table(:,:)
+        character(len=*), intent(in), optional :: method
+        real(dp), intent(in), optional :: alpha
+        type(proportion_interval_result) :: ci
+        character(len=:), allocatable :: m
+        real(dp) :: aa, scale, total, n, a,b,c,d, p1,q1,p2,q2, diff,z,h,w
+        real(dp) :: cov, denom, correction, omphi, dl1,du1,dl2,du2, f(4), gap(4)
+        real(dp) :: r1,r2,shift1,shift2,st,su,rdiff,delta_low,delta_upp
+        if (any(shape(table)/=[2,2])) then
+            ci%message='Paired confidence interval requires a 2 by 2 table'; return
+        end if
+        if (.not.all(ieee_is_finite(table))) then
+            ci%message='Paired counts must be finite'; return
+        end if
+        if (any(table<0.0_dp)) then
+            ci%message='Paired counts must be nonnegative'; return
+        end if
+        scale=maxval(table)
+        if (scale<=0.0_dp) then
+            ci%message='Paired counts must have a positive total'; return
+        end if
+        aa=0.05_dp
+        if (present(alpha)) aa=alpha
+        if (.not.ieee_is_finite(aa)) then
+            ci%message='Alpha must be finite'; return
+        end if
+        if (aa<=0.0_dp .or. aa>=1.0_dp .or. 0.5_dp*aa<=0.0_dp) then
+            ci%message='Alpha must be in (0,1) with representable half-tail'; return
+        end if
+        m='newcomb'
+        if (present(method)) m=trim(method)
+        ! Normalize before forming products; never sum counts in integer arithmetic.
+        total=sum(table/scale)
+        if (scale>huge(n)/total) then
+            ci%message='Paired count total exceeds representable range'; return
+        end if
+        n=scale*total
+        a=(table(1,1)/scale)/total; b=(table(1,2)/scale)/total
+        c=(table(2,1)/scale)/total; d=(table(2,2)/scale)/total
+        p1=a+b; q1=c+d; p2=a+c; q2=b+d
+        diff=(table(1,2)-table(2,1))/n
+        z=accurate_normal_isf(0.5_dp*aa)
+        h=z/sqrt(n)
+        select case(m)
+        case('wald')
+            ! Var of the paired difference is Pr(discordant)*Pr(concordant)
+            ! plus 4*Pr(+1)*Pr(-1). This avoids subtracting near-equal terms.
+            w=h*hypot(sqrt(b+c)*sqrt(a+d),2.0_dp*sqrt(b)*sqrt(c))
+            ci%lower=diff-w; ci%upper=diff+w
+        case('newcomb','newcombe')
+            call paired_wilson_widths(p1,q1,h,dl1,du1,r1,shift1,st,su)
+            call paired_wilson_widths(p2,q2,h,dl2,du2,r2,shift2,st,su)
+            denom=sqrt(p1)*sqrt(q1)*sqrt(p2)*sqrt(q2)
+            omphi=1.0_dp
+            if (denom>0.0_dp) then
+                cov=a*d-b*c
+                if (cov<=0.0_dp) then
+                    omphi=1.0_dp-min(0.0_dp,max(-1.0_dp,cov/denom))
+                else if (n>2.0_dp) then
+                    correction=0.5_dp/n
+                    if (cov>correction) then
+                        ! Evaluate 1-phi directly, even for almost all concordant
+                        ! pairs.  a*d/denom is the product of these four roots.
+                        f=[sqrt(a/p1),sqrt(d/q1),sqrt(a/p2),sqrt(d/q2)]
+                        gap=[(b/p1)/(1.0_dp+f(1)),(c/q1)/(1.0_dp+f(2)), &
+                             (c/p2)/(1.0_dp+f(3)),(b/q2)/(1.0_dp+f(4))]
+                        omphi=gap(1)+f(1)*(gap(2)+f(2)*(gap(3)+f(3)*gap(4))) &
+                            +(b*c+correction)/denom
+                        omphi=min(1.0_dp,max(0.0_dp,omphi))
+                    end if
+                end if
+            end if
+            delta_low=dl1-du2; delta_upp=du1-dl2
+            if (omphi<0.01_dp .and. r1+r2>=tiny(1.0_dp)) then
+                ! For nearly concordant pairs, evaluate the difference of
+                ! Wilson half-widths by rationalization before adding shifts.
+                rdiff=(st*su/(r1+r2))*(st*su*diff)*(q1-p2)
+                delta_low=rdiff-shift1-shift2
+                delta_upp=rdiff+shift1+shift2
+            end if
+            w=hypot(delta_low,sqrt(2.0_dp*omphi)*sqrt(dl1)*sqrt(du2))
+            ci%lower=max(-1.0_dp,diff-w)
+            w=hypot(delta_upp,sqrt(2.0_dp*omphi)*sqrt(du1)*sqrt(dl2))
+            ci%upper=min(1.0_dp,diff+w)
+        case default
+            ci%message='Unknown paired confidence-interval method'; return
+        end select
+        ci%status=0; ci%message='OK'
+    end function confint_proportions_paired_real
+
+    pure subroutine paired_wilson_widths(p,q,h,dl,du,r,shift,st,su)
+        !! Wilson distances from the sample proportion, computed without
+        !! subtracting nearly equal endpoints or squaring a large h=z/sqrt(n).
+        real(dp), intent(in) :: p
+        real(dp), intent(in) :: q
+        real(dp), intent(in) :: h
+        real(dp), intent(out) :: dl
+        real(dp), intent(out) :: du
+        real(dp), intent(out) :: r
+        real(dp), intent(out) :: shift
+        real(dp), intent(out) :: st
+        real(dp), intent(out) :: su
+        real(dp) :: t,g,invh
+        if (h<=1.0_dp) then
+            su=1.0_dp/sqrt(1.0_dp+h*h)
+            st=h*su
+        else
+            invh=1.0_dp/h
+            st=1.0_dp/sqrt(1.0_dp+invh*invh)
+            su=invh*st
+        end if
+        t=st*st
+        g=st*sqrt(p)*sqrt(q)
+        r=hypot(g*su,0.5_dp*t)
+        shift=0.5_dp*t*(q-p)
+        dl=max(0.0_dp,r-shift); du=max(0.0_dp,r+shift)
+        if (shift>0.5_dp*r .and. du>0.0_dp) dl=g*(g/du)
+        if (-shift>0.5_dp*r .and. dl>0.0_dp) du=g*(g/dl)
+    end subroutine paired_wilson_widths
 
     function proportion_ztest(count,nobs,value,alternative,prop_var) result(t)
         integer, intent(in) :: count              !! Successes
@@ -1157,6 +1517,28 @@ contains
             end if
         end if
     end subroutine
+
+    pure elemental real(dp) function samplesize_confint_proportion(proportion,half_length,alpha,method) result(n)
+        !! Continuous sample size for a normal-approximation confidence interval.
+        real(dp), intent(in) :: proportion
+        real(dp), intent(in) :: half_length
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: method
+        real(dp) :: a, z, v
+        n=ieee_value(0.0_dp,ieee_quiet_nan)
+        a=0.05_dp
+        if (present(alpha)) a=alpha
+        if (present(method)) then
+            if (method/='normal') return
+        end if
+        if (.not.all(ieee_is_finite([proportion,half_length,a]))) return
+        if (proportion<0.0_dp .or. proportion>1.0_dp .or. half_length<=0.0_dp) return
+        if (a<=0.0_dp .or. a>=1.0_dp .or. a*0.5_dp==0.0_dp) return
+        z=accurate_normal_isf(a*0.5_dp)
+        if (.not.ieee_is_finite(z)) return
+        v=sqrt(proportion)*sqrt(1.0_dp-proportion)*z
+        n=(v/half_length)**2
+    end function samplesize_confint_proportion
 
     pure real(dp) function proportion_effectsize(prop1,prop2) result(e)
         real(dp), intent(in) :: prop1 !! First population proportion [0,1]

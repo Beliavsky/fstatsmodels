@@ -5,8 +5,8 @@ program test_glm_power
     use statsmodels, only : glm_gamma_log, glm_inverse_gaussian_log, glm_tweedie_log, glm_power_results
     implicit none
     integer, parameter :: dp=real64
-    integer :: id, n, k, nparams, ifam, add_flag, i, u, cases, checks
-    real(dp) :: power, expected_stats(6), max_error, err
+    integer :: id, n, k, nparams, ifam, add_flag, i, u, ul, cases, checks
+    real(dp) :: power, expected_stats(6), max_error, err,llref
     real(dp), allocatable :: y(:),x(:,:),offset(:),exposure(:),params(:),bse(:),cov(:,:),fitmean(:),fitvar(:)
     real(dp), allocatable :: means(:),vars(:)
     logical :: valid, insert_it
@@ -16,6 +16,8 @@ program test_glm_power
     file='test/fixtures/glm_power_reference.dat'
     if (command_argument_count()>0) call get_command_argument(1,file)
     open(newunit=u,file=trim(file),action='read',status='old')
+    if (command_argument_count()==0) open(newunit=ul,file= &
+        'test/fixtures/glm_power_llf_reference.dat',action='read',status='old')
     read(u,*) cases
     max_error=0.0_dp;checks=0
     do id=1,cases
@@ -65,7 +67,13 @@ program test_glm_power
             call check_one(fit%aic,expected_stats(5),'aic')
             call check_one(fit%bic_llf,expected_stats(6),'bic')
         else
-            if (.not.ieee_is_nan(fit%llf)) error stop 'Tweedie quasi model must not report an exact likelihood'
+            if (.not.all(ieee_is_finite([fit%llf,fit%aic,fit%bic_llf]))) error stop 'Tweedie likelihood missing'
+            if (command_argument_count()==0) then
+                read(ul,*) llref
+                call check_one(fit%llf,llref,'Tweedie llf')
+                call check_one(fit%aic,-2*llref+2*nparams,'Tweedie AIC')
+                call check_one(fit%bic_llf,-2*llref+log(real(n,dp))*nparams,'Tweedie BIC')
+            end if
         end if
         means=fit%predict(x,offset=offset,exposure=exposure,valid=valid)
         if (.not.valid) error stop 'GLM prediction rejected training design'
@@ -80,6 +88,7 @@ program test_glm_power
         deallocate(y,x,offset,exposure,params,bse,cov,fitmean,fitvar)
     end do
     close(u)
+    if (command_argument_count()==0) close(ul)
     print '(a,i0,a,i0,a,es12.4)', 'PASS GLM power families: ',cases, &
         ' data sets, ',checks,' scalar numerical checks; max scaled error ',max_error
     ! Bad input checks.
@@ -91,7 +100,7 @@ program test_glm_power
         if (fit%status==0) error stop 'Gamma accepted zero response'
         fit=glm_inverse_gaussian_log(bad_y,bad_x)
         if (fit%status==0) error stop 'Inverse Gaussian accepted zero response'
-        fit=glm_tweedie_log(bad_y,bad_x,0.8_dp)
+        fit=glm_tweedie_log(bad_y,bad_x,-0.8_dp)
         if (fit%status==0) error stop 'Tweedie accepted unsupported variance power'
         bad_exposure(2)=-1.0_dp
         fit=glm_tweedie_log(bad_y,bad_x,1.5_dp,exposure=bad_exposure)

@@ -3,9 +3,11 @@
 module statsmodels_gee_score
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
-    use statsmodels_gee, only: gee_results, gee_nested_results, gee_unstructured_results, &
+    use statsmodels_gee, only: gee_log_variance, gee_family_parameters_valid, gee_new_link, gee_link_derivative, &
+        gee_results, gee_nested_results, gee_unstructured_results, &
         gee_stationary_results, gee_regularized_results, nested_sort, nested_matrices, &
         unstructured_matrices, stationary_matrices, gee_linear_solve, unstructured_cholesky
+    use statsmodels_gee_ar1, only: ar1_matrices
     use scifort_incomplete_gamma, only: gammaincc
     implicit none
     private
@@ -156,6 +158,15 @@ contains
             res%message='Need matching null clusters and at least two independent clusters'
             return
         end if
+        if (allocated(fit%ar1_time)) then
+            res%message='Require the original nongrid AR(1) observation order and schedule'
+            if (size(fit%ar1_time)/=n.or..not.all(ieee_is_finite(fit%ar1_time))) return
+            do g=1,ng
+                do i=first(g,1)+1,first(g+1,1)-1
+                    if (fit%ar1_time(ord(i))-fit%ar1_time(ord(i-1))<1.0e-8_dp) return
+                end do
+            end do
+        end if
         if (k>1) ti=labels(ord,2)
         select type(fit)
         class is(gee_stationary_results)
@@ -191,9 +202,26 @@ contains
             if (any(y<0.0_dp.or.y/=anint(y)).or.any(mu<=0.0_dp)) return
             dmu=mu
             v=max(1.0e-12_dp,mu)
+        case('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp).or.any(mu<=0.0_dp)) return
+            dmu=mu
+            v=mu*mu
+            if (fit%family=='inverse_gaussian') v=v*mu
+            if (.not.all(ieee_is_finite(v)).or.any(v<=0.0_dp)) return
+        case('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.any(mu<=0.0_dp)) return
+            if (.not.gee_family_parameters_valid(fit%family,fit%alpha,fit%var_power)) return
+            dmu=mu
+            v=gee_log_variance(fit%family,mu,fit%alpha,fit%var_power)
+            if (.not.all(ieee_is_finite(v)).or.any(v<=0.0_dp)) return
         case default
             return
         end select
+        if (gee_new_link(fit%family,fit%link)) then
+            call gee_link_derivative(fit%family,fit%link,mu,dmu,ok)
+            if (.not.ok) return
+            if (fit%family=='binomial') v=mu*(1.0_dp-mu)
+        end if
         z=(y(ord)-mu)/sqrt(v)
         ! Euclidean rank-revealing basis of the null and enlarged design.
         ! Rescale to unit RMS to avoid tiny pivots in the sensitivity solves.
@@ -305,6 +333,11 @@ contains
             class is(gee_stationary_results)
                 call stationary_matrices(a,v,dmu,z,first(:ng+1,1),ti,fit%correlation,b,s,ok,c)
             class default
+                if (allocated(fit%ar1_time)) then
+                    call ar1_matrices(a,v,dmu,z,first(:ng+1,1),fit%dep_params,b,s,c,time=fit%ar1_time(ord))
+                    ok=all(ieee_is_finite(b)).and.all(ieee_is_finite(s)).and.all(ieee_is_finite(c))
+                    return
+                end if
                 np=size(a,2)
                 allocate(d(maxval(first(2:ng+1,1)-first(:ng,1)),np+1),avg(np+1),sg(np))
                 rho=fit%dep_params

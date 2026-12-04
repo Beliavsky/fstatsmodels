@@ -51,16 +51,26 @@ module statsmodels_filters
 
 contains
 
-    function hpfilter(x, lamb) result(res)
+    function hpfilter(x, lamb, one_sided) result(res)
         !! O(n) banded Cholesky solution of (I + lamb * D^T D) trend = x,
-        !! where D is the second-difference operator. Input must have n>=2.
+        !! where D is the second-difference operator. The two-sided path needs n>=2.
+        !! The one-sided path uses an exact-diffuse Kalman filter and permits n=1.
         real(dp), intent(in) :: x(:)            !! observed series, shape (n)
         real(dp), intent(in), optional :: lamb  !! nonnegative HP penalty (default 1600)
+        logical, intent(in), optional :: one_sided !! Causal exact-diffuse Kalman filter
         type(filter_results) :: res
         real(dp), allocatable :: main(:), sub1(:), sub2(:), diag(:), l1(:), l2(:), y(:)
         real(dp) :: lambda, residual
         integer :: n, i
 
+        lambda = 1600.0_dp
+        if (present(lamb)) lambda = lamb
+        if (present(one_sided)) then
+            if (one_sided) then
+                res = hpfilter_causal(x,lambda)
+                return
+            end if
+        end if
         n = size(x)
         if (n < 2) then
             res%message = 'HP filter needs at least two observations'
@@ -70,8 +80,6 @@ contains
             res%message = 'HP filter requires finite observations'
             return
         end if
-        lambda = 1600.0_dp
-        if (present(lamb)) lambda = lamb
         if (.not. ieee_is_finite(lambda)) then
             res%message = 'HP penalty must be finite'
             return
@@ -126,6 +134,96 @@ contains
         res%status = 0
         res%message = 'OK'
     end function hpfilter
+
+    function hpfilter_causal(x, lambda) result(res)
+        !! Exact diffuse initialization of local linear trend with
+        !! noise covariance q*[1,1]'*[1,1], q=1/lambda, measurement variance 1.
+        !! After two observations the filtered level and slope are x(2) and
+        !! x(2)-x(1), with covariance [[1,1],[1,2]]. No future observations
+        !! enter the recursion. Constant work per observation.
+        real(dp), intent(in) :: x(:)
+        real(dp), intent(in) :: lambda
+        type(filter_results) :: res
+        real(dp) :: p11,p12,p22,a,b,c,detp,inv_s,q_over_s,denom,q,k1,k2
+        real(dp) :: scale,newscale,level,slope,obs,pred,innov,cyc,newlevel,limit
+        integer :: n,i,astat
+        n=size(x)
+        if (n<1) then
+            res%message='One-sided HP filter requires at least one observation'; return
+        end if
+        if (.not.all(ieee_is_finite(x))) then
+            res%message='One-sided HP filter requires finite observations'; return
+        end if
+        if (.not.ieee_is_finite(lambda)) then
+            res%message='HP penalty must be finite'; return
+        end if
+        if (lambda<=0.0_dp) then
+            res%message='One-sided HP penalty must be positive'; return
+        end if
+        allocate(res%cycle(n),res%trend(n),stat=astat)
+        if (astat/=0) then
+            res%message='One-sided HP allocation failed'; return
+        end if
+        res%cycle(:min(n,2))=0.0_dp
+        res%trend(:min(n,2))=x(:min(n,2))
+        if (n>=3) then
+            scale=maxval(abs(x(:2)))
+            level=0.0_dp; slope=0.0_dp
+            if (scale>0.0_dp) then
+                level=x(2)/scale; slope=level-x(1)/scale
+            end if
+            p11=1.0_dp; p12=1.0_dp; p22=2.0_dp
+            do i=3,n
+                ! Running scale only: even rounding at a given prefix does
+                ! not depend on the magnitude of subsequent observations.
+                newscale=max(scale,abs(x(i)))
+                if (newscale>scale) then
+                    level=level*(scale/newscale); slope=slope*(scale/newscale)
+                    scale=newscale
+                end if
+                obs=0.0_dp
+                if (scale>0.0_dp) obs=x(i)/scale
+                a=p11+2.0_dp*p12+p22; b=p12+p22; c=p22
+                detp=max(0.0_dp,p11*p22-p12*p12)
+                if (lambda<1.0_dp) then
+                    ! Avoid overflow of 1/lambda for tiny positive penalties.
+                    denom=1.0_dp+lambda*(1.0_dp+a)
+                    inv_s=lambda/denom; q_over_s=1.0_dp/denom
+                else
+                    q=1.0_dp/lambda
+                    denom=1.0_dp+a+q
+                    inv_s=1.0_dp/denom; q_over_s=q/denom
+                end if
+                k1=a*inv_s+q_over_s; k2=b*inv_s+q_over_s
+                pred=level+slope; innov=obs-pred
+                cyc=inv_s*innov
+                if (k1<0.5_dp) then
+                    newlevel=pred+k1*innov
+                else
+                    newlevel=obs-cyc
+                end if
+                if (k2<0.5_dp) then
+                    slope=slope+k2*innov
+                else
+                    slope=obs-level-(1.0_dp+a-b)*inv_s*innov
+                end if
+                level=newlevel
+                ! Positive algebraic form of the covariance update; avoids
+                ! subtracting two terms of order 1/lambda when lambda is tiny.
+                p22=(c+detp)*inv_s+(1.0_dp+p11)*q_over_s
+                p11=k1; p12=k2
+                if (scale>1.0_dp) then
+                    limit=huge(scale)/scale
+                    if (abs(level)>limit .or. abs(cyc)>limit) then
+                        deallocate(res%trend,res%cycle)
+                        res%message='One-sided HP output exceeds representable range'; return
+                    end if
+                end if
+                res%trend(i)=scale*level; res%cycle(i)=scale*cyc
+            end do
+        end if
+        res%first_index=1; res%last_index=n; res%status=0; res%message='OK'
+    end function hpfilter_causal
 
     function bkfilter_1d(x, low, high, k) result(res)
         !! Symmetric, zero-sum Baxter-King finite band-pass convolution.

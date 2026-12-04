@@ -834,3 +834,114 @@ and the normal-gamma latent-scale EM/ECME algorithm, extending the existing
 third-party source code or numerical tables were added. The reference
 generator uses NumPy and SciPy (joint likelihood optimization and density
 evaluation).
+
+## Version 0.349.0: deterministic minimum covariance determinant
+
+`src/robust_covariance.f90` implements the DetMCD algorithm using published
+statistical formulas and the algorithm structure in
+https://www.statsmodels.org/dev/_modules/statsmodels/robust/covariance.html .
+The upstream statsmodels BSD-3-Clause license is retained in
+`licenses/statsmodels-BSD-3-Clause.txt`. See the continuation notes for references,
+including Hubert, Rousseeuw and Verdonck (2012), and details of the independent
+NumPy/SciPy reference generator.
+
+## Version 0.350.0: deterministic S covariance
+
+The independent Fortran implementation in `src/robust_covariance.f90` follows
+the algorithm structure of `statsmodels.robust.covariance.CovDetS` and Hubert,
+Rousseeuw, Vanpaemel and Verdonck (2015), DOI: 10.1016/j.csda.2014.07.013.
+The statsmodels BSD-3-Clause license is retained in `licenses/`. The reference
+generator uses NumPy/SciPy and statsmodels MAD; see `docs/CONTINUATION_0.350.0.md`.
+
+## Version 0.352.0: deterministic S regression
+
+`src/resistant_linear_model.f90` is an independent numerical implementation
+following the algorithm in `statsmodels.robust.resistant_linear_model.RLMDetS`
+(BSD-3-Clause, see `licenses/statsmodels-BSD-3-Clause.txt`), and Salibian-Barrera
+and Yohai (2006). See `docs/CONTINUATION_0.352.0.md` for the mathematical
+references, interface changes and independent reference calculations.
+
+## Version 0.353.0: deterministic MM regression
+
+The independent numerical implementation `rlm_det_smm` in
+`src/resistant_linear_model.f90` follows the two-stage algorithm of
+`statsmodels.robust.resistant_linear_model.RLMDetSMM` (BSD-3-Clause, see
+`licenses/statsmodels-BSD-3-Clause.txt`). See `docs/CONTINUATION_0.353.0.md`
+for the sources, interface differences and reference calculations.
+
+
+## Version 0.359.0: multicollinearity diagnostics
+
+`src/multicollinearity.f90` follows the numerical definitions and null-space
+classification of the BSD-3-Clause statsmodels development module
+`statsmodels.stats.multicollinearity`, authored by Josef Perktold. Consulted:
+https://www.statsmodels.org/dev/_modules/statsmodels/stats/multicollinearity.html .
+The original statsmodels BSD-3-Clause license is retained in
+`licenses/statsmodels-BSD-3-Clause.txt`. The Fortran numerical implementation
+uses independent scaling and cyclic Jacobi sweeps. See
+`docs/CONTINUATION_0.359.0.md` for numerical differences, references and tests.
+
+## Version 0.360.0: general ARMA innovations estimation
+
+`src/innovations_estimator.f90` and `src/armax_gls.f90` implement the numerical
+method described by Brockwell and Davis (2016), section 5.1.3, and upstream
+statsmodels PR #11229, https://github.com/statsmodels/statsmodels/pull/11229/files
+(BSD-3-Clause, `licenses/statsmodels-BSD-3-Clause.txt`). The independently
+implemented Fortran pivoted solve and scaled covariance calculations are
+explained in `docs/CONTINUATION_0.360.0.md`.
+
+
+## Version 0.361.0: covariance variance flooring and multivariate least squares
+
+Independent numerical implementations in `src/correlation_tools.f90` and
+`src/multivariate_ls.f90` follow the corresponding statsmodels algorithms
+(BSD-3-Clause, `licenses/statsmodels-BSD-3-Clause.txt`). Consulted upstream
+sources are listed in `docs/CONTINUATION_0.361.0.md`. The shared SVD and
+regression hypothesis routines are existing project code.
+
+## Version 0.364.0: exact binomial confidence intervals
+
+`src/proportion.f90` independently implements the probability-ordered test
+and inversion described by statsmodels `proportion_confint` and SciPy
+`binomtest`, including the latter's relative probability tie tolerance.
+The interval-hull breakpoint algorithm is a new numerical implementation
+of test inversion; no Python source was copied. References:
+https://www.statsmodels.org/stable/generated/statsmodels.stats.proportion.proportion_confint.html
+and https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.binomtest.html.
+SciPy and statsmodels were used for numerical reference calculations.
+
+## Treatment-effect target groups and propensity clipping (v0.365.0)
+
+Independent Fortran implementation of upstream statsmodels treatment-effect
+formulas (PR #10233 and `ps_bounds` API). No Python source copied. References:
+https://github.com/statsmodels/statsmodels/pull/10233 and
+https://github.com/statsmodels/statsmodels/blob/main/statsmodels/treatment/treatment_effects.py .
+Independent references use Python statsmodels 0.14.6 Logit and NumPy/SciPy.
+
+## Probit treatment selection (v0.367.0)
+
+Independent implementation of Probit selection and joint estimating-equation
+inference, following the statsmodels TreatmentEffect notebook and score-based
+GMM formulation (BSD-3-Clause, `licenses/statsmodels-BSD-3-Clause.txt`).
+https://www.statsmodels.org/stable/examples/notebooks/generated/treatment_effect.html
+Existing Fortran likelihood and derivative routines are reused. No Python
+source copied. Numerical references use statsmodels 0.14.6 and SciPy.
+
+## v0.372.0: robust positive-response GLM covariance
+
+Independent Fortran implementation of GLM observed-information sandwich
+formulas verified against the installed BSD-licensed statsmodels 0.14.6
+`genmod.generalized_linear_model.GLM.hessian_factor`, `score_factor`,
+`stats.sandwich_covariance` and `base.covtype.get_robustcov_results`.
+The Python reference generator calls these upstream APIs. No upstream Python
+source code was copied into the Fortran implementation; the existing
+Fortran cluster aggregation kernel is reused.
+
+## v0.373.0: weighted positive-response GLM regularization
+
+Independent extension of the existing Fortran fixed-dispersion GLM solver to
+translate observation weighting in statsmodels `GLM.fit_regularized`, using
+weighted family deviance, score and expected-information formulas. Numerical
+references use statsmodels 0.14.6 and SciPy's constrained optimization and
+root solvers. No upstream Python source code was copied into Fortran.
+https://www.statsmodels.org/v0.14.6/generated/statsmodels.genmod.generalized_linear_model.GLM.fit_regularized.html

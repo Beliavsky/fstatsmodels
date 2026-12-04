@@ -74,8 +74,8 @@ program test_armax_gls
         fit=armax_gls_fit(ygood,xgood,0,0,n_iter=0)
         if (fit%status/=0.or.fit%iterations/=0) error stop 'Zero-step initial OLS must work'
         if (fit%regression%status/=0) error stop 'Zero-step OLS covariance unavailable'
-        fit=armax_gls_fit(ygood,xgood,1,0,arma_estimator='innovations')
-        if (fit%status==0) error stop 'Incompatible estimator must fail'
+        fit=armax_gls_fit(ygood,xgood,1,0,arma_estimator='innovations',m=0)
+        if (fit%status==0) error stop 'Invalid innovations recursion level must fail'
         fit=armax_gls_fit(ygood,xgood,1,0,arma_estimator='unsupported')
         if (fit%status==0) error stop 'Unknown estimator must fail'
         fit=armax_gls_fit(ygood,xgood,1,0,n_iter=-1)

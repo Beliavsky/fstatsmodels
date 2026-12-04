@@ -4,7 +4,7 @@
 module statsmodels_sandwich_covariance
     use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
-    use statsmodels_regression, only : regression_results
+    use statsmodels_regression, only : regression_results, cluster_jackknife_linear
     implicit none
     private
     integer, parameter :: dp = real64
@@ -12,6 +12,8 @@ module statsmodels_sandwich_covariance
     public :: sandwich_covariance_result, two_way_cluster_covariance_result
     public :: cov_white_simple, cov_hac, cov_cluster, cov_cluster_2groups
     public :: cov_nw_panel, cov_nw_groupsum
+    ! Internal score-level kernels shared with nonlinear GLMs.
+    public :: clustered_meat, cluster_factor, panel_hac_covariance
 
     type :: sandwich_covariance_result
         real(dp), allocatable :: cov(:,:)          !! Sandwich covariance matrix, (k,k)
@@ -116,16 +118,33 @@ contains
         out%message='OK'
     end function cov_hac
 
-    function cov_cluster(fit, group, use_correction) result(out)
-        !! One-way CRV1 covariance with optional statsmodels finite-cluster adjustment.
-        type(regression_results), intent(in) :: fit !! Fitted unweighted OLS model
+    function cov_cluster(fit, group, use_correction, crv_type) result(out)
+        !! One-way CRV1, CRV3 or mean-centered cluster jackknife covariance.
+        type(regression_results), intent(in) :: fit !! Fitted OLS (or WLS for jackknife types)
         integer, intent(in) :: group(:)            !! Cluster IDs (arbitrary integer labels), n
         logical, optional, intent(in) :: use_correction !! Use CR1 correction (default true)
+        character(len=*), optional, intent(in) :: crv_type !! cluster (default), cluster-crv3, cluster-jk
         type(sandwich_covariance_result) :: out
         real(dp), allocatable :: xu(:,:), bread(:,:), meat(:,:)
         integer :: n, k, ng
         logical :: corrected
 
+        corrected=.true.
+        if (present(use_correction)) corrected=use_correction
+        if (present(crv_type)) then
+            select case (crv_type)
+            case ('cluster')
+                ! Preserve the existing CRV1 implementation.
+            case ('cluster-crv3','cluster-jk')
+                call cluster_jackknife_linear(fit,group,crv_type=='cluster-jk',corrected, &
+                                              out%cov,out%n_clusters,out%message)
+                if (allocated(out%cov)) out%status=0
+                return
+            case default
+                out%message='Unknown crv_type: use cluster, cluster-crv3 or cluster-jk'
+                return
+            end select
+        end if
         call get_scores(fit,xu,bread,out%message)
         if (.not.allocated(xu)) return
         n=size(xu,1)
@@ -152,18 +171,25 @@ contains
         out%message='OK'
     end function cov_cluster
 
-    function cov_cluster_2groups(fit, group1, group2, use_correction) result(out)
+    function cov_cluster_2groups(fit, group1, group2, use_correction, crv_type) result(out)
         !! Cameron-Gelbach-Miller two-way CRV1: V_g1+V_g2-V_(g1,g2).
         type(regression_results), intent(in) :: fit !! Fitted unweighted OLS model
         integer, intent(in) :: group1(:)           !! First cluster ID per observation
         integer, intent(in) :: group2(:)           !! Second cluster ID per observation
         logical, optional, intent(in) :: use_correction !! Use CR1 corrections (default true)
+        character(len=*), optional, intent(in) :: crv_type !! only cluster (CRV1)
         type(two_way_cluster_covariance_result) :: out
         type(sandwich_covariance_result) :: first, second
         real(dp), allocatable :: xu(:,:), bread(:,:), meat(:,:)
         integer :: n, k, ng
         logical :: corrected
 
+        if (present(crv_type)) then
+            if (crv_type /= 'cluster') then
+                out%message='Two-way clustering supports only CRV1 (cluster)'
+                return
+            end if
+        end if
         call get_scores(fit,xu,bread,out%message)
         if (.not.allocated(xu)) return
         n=size(xu,1)
@@ -203,21 +229,31 @@ contains
     end function cov_cluster_2groups
 
     function cov_nw_panel(fit, nlags, groupidx, kernel, correction) result(out)
+        type(regression_results), intent(in) :: fit
+        integer, intent(in) :: nlags
+        integer, intent(in) :: groupidx(:,:)
+        character(len=*), optional, intent(in) :: kernel, correction
+        type(sandwich_covariance_result) :: out
+        real(dp), allocatable :: xu(:,:), bread(:,:)
+        call get_scores(fit,xu,bread,out%message)
+        if (.not.allocated(xu)) return
+        out=cov_nw_panel_scores(xu,bread,nlags,groupidx,kernel,correction)
+    end function cov_nw_panel
+
+    function cov_nw_panel_scores(xu,bread, nlags, groupidx, kernel, correction) result(out)
         !! Panel Newey-West HAC: lagged scores are paired only within individuals.
         !! Mirrors statsmodels.stats.sandwich_covariance.cov_nw_panel.
-        type(regression_results), intent(in) :: fit !! Fitted unweighted OLS, group-stacked/time-ordered
+        real(dp), intent(in) :: xu(:,:),bread(:,:)
         integer, intent(in) :: nlags !! Maximum lag within a group, >=0 and < longest group length
         integer, intent(in) :: groupidx(:,:) !! Bounds (2,ng): [first,last] per group, 1-based and inclusive
         character(len=*), optional, intent(in) :: kernel !! 'bartlett' (default) or 'uniform'
         character(len=*), optional, intent(in) :: correction !! 'hac' (default), 'cluster', or 'none'
         type(sandwich_covariance_result) :: out
-        real(dp), allocatable :: xu(:,:), bread(:,:), meat(:,:), cross(:,:)
+        real(dp), allocatable :: meat(:,:), cross(:,:)
         real(dp) :: weight
         integer :: n, k, ng, ig, lag, first, last, previous, max_span, correction_code
         logical :: bartlett, valid
 
-        call get_scores(fit,xu,bread,out%message)
-        if (.not.allocated(xu)) return
         n=size(xu,1)
         k=size(xu,2)
         if (nlags<0) then
@@ -292,26 +328,36 @@ contains
         out%n_clusters=ng
         out%status=0
         out%message='OK'
-    end function cov_nw_panel
+    end function cov_nw_panel_scores
 
     function cov_nw_groupsum(fit, nlags, time, kernel, correction) result(out)
+        type(regression_results), intent(in) :: fit
+        integer, intent(in) :: nlags
+        integer, intent(in) :: time(:)
+        character(len=*), optional, intent(in) :: kernel, correction
+        type(sandwich_covariance_result) :: out
+        real(dp), allocatable :: xu(:,:), bread(:,:)
+        call get_scores(fit,xu,bread,out%message)
+        if (.not.allocated(xu)) return
+        out=cov_nw_groupsum_scores(xu,bread,nlags,time,kernel,correction)
+    end function cov_nw_groupsum
+
+    function cov_nw_groupsum_scores(xu,bread, nlags, time, kernel, correction) result(out)
         !! Driscoll-Kraay covariance: HAC of score sums for successive time periods.
         !! Mirrors statsmodels.stats.sandwich_covariance.cov_nw_groupsum.
-        type(regression_results), intent(in) :: fit !! Fitted unweighted OLS, rows may be in any order
+        real(dp), intent(in) :: xu(:,:),bread(:,:)
         integer, intent(in) :: nlags !! Maximum temporal lag >=0
         integer, intent(in) :: time(:) !! Time IDs, one per observation; every consecutive period present
         character(len=*), optional, intent(in) :: kernel !! 'bartlett' (default) or 'uniform'
         character(len=*), optional, intent(in) :: correction !! 'none' (default), 'hac', or 'cluster'
         type(sandwich_covariance_result) :: out
-        real(dp), allocatable :: xu(:,:), bread(:,:), grouped(:,:), meat(:,:), cross(:,:)
+        real(dp), allocatable :: grouped(:,:), meat(:,:), cross(:,:)
         integer, allocatable :: counts(:)
         integer(kind=int64) :: time_first, time_last, span
         integer :: n, k, t, lag, i, period, correction_code
         real(dp) :: weight
         logical :: bartlett, valid
 
-        call get_scores(fit,xu,bread,out%message)
-        if (.not.allocated(xu)) return
         n=size(xu,1)
         k=size(xu,2)
         if (nlags<0) then
@@ -378,7 +424,81 @@ contains
         out%n_periods=t
         out%status=0
         out%message='OK'
-    end function cov_nw_groupsum
+    end function cov_nw_groupsum_scores
+
+    function panel_hac_covariance(scores,bread,cov_type,nlags,groups,time,kernel, &
+            hac_correction,use_correction) result(out)
+        !! Shared GLM panel HAC and Driscoll-Kraay sandwich on score rows.
+        !! Input scores already incorporate the desired frequency convention.
+        real(dp), intent(in) :: scores(:,:),bread(:,:)
+        character(len=*), intent(in) :: cov_type
+        integer, intent(in), optional :: nlags,groups(:),time(:)
+        character(len=*), intent(in), optional :: kernel,hac_correction
+        logical, intent(in), optional :: use_correction
+        type(sandwich_covariance_result) :: out
+        integer, allocatable :: bounds(:,:)
+        integer :: n,k,i,ng
+        character(len=12) :: correction
+        logical :: boundary
+        n=size(scores,1); k=size(scores,2)
+        out%message='Panel HAC requires nonempty finite scores and a matching finite bread'
+        if (n<1.or.k<1.or.size(bread,1)/=k.or.size(bread,2)/=k) return
+        if (.not.all(ieee_is_finite(scores)).or..not.all(ieee_is_finite(bread))) return
+        out%message='Panel HAC requires a nonnegative hac_lags'
+        if (.not.present(nlags)) return
+        if (nlags<0) return
+        if (cov_type=='hac-panel') then
+            correction='hac'
+        else if (cov_type=='hac-groupsum') then
+            correction='cluster'
+        else
+            out%message='Unknown panel HAC covariance type'; return
+        end if
+        if (present(use_correction)) then
+            if (.not.use_correction) correction='none'
+        end if
+        if (present(hac_correction)) then
+            out%message='Unknown hac_correction: expected none, hac or cluster'
+            select case(parse_panel_correction(hac_correction,-1))
+            case(0); correction='none'
+            case(1); correction='hac'
+            case(2); correction='cluster'
+            case default; return
+            end select
+        end if
+        if (present(groups)) then
+            out%message='groups must have one entry per row'
+            if (size(groups)/=n) return
+        end if
+        if (present(time)) then
+            out%message='time must have one entry per row'
+            if (size(time)/=n) return
+        end if
+        if (cov_type=='hac-panel') then
+            out%message='Panel HAC requires stacked groups or time resets'
+            if (.not.present(groups).and..not.present(time)) return
+            allocate(bounds(2,n)); ng=1; bounds(1,1)=1
+            do i=2,n
+                if (present(groups)) then
+                    boundary=groups(i)/=groups(i-1)
+                else
+                    boundary=time(i)<time(i-1)
+                end if
+                if (boundary) then
+                    bounds(2,ng)=i-1; ng=ng+1; bounds(1,ng)=i
+                end if
+            end do
+            bounds(2,ng)=n
+            out=cov_nw_panel_scores(scores,bread,nlags,bounds(:,:ng),kernel,correction)
+        else
+            out%message='Group-sum HAC requires time labels'
+            if (.not.present(time)) return
+            out=cov_nw_groupsum_scores(scores,bread,nlags,time,kernel,correction)
+            ! statsmodels uses time resets for inference df, but the number
+            ! of distinct periods for the small-sample covariance factor.
+            if (out%status==0) out%n_clusters=1+count(time(2:)<time(:n-1))
+        end if
+    end function panel_hac_covariance
 
     pure subroutine parse_panel_kernel(kernel,bartlett,valid)
         character(len=*), optional, intent(in) :: kernel !! Requested kernel

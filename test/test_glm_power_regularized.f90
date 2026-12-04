@@ -70,7 +70,7 @@ program test_glm_power_regularized
         if (fam<3) then
             call check([fit%llf],stats(3:3),'log likelihood')
         else
-            if (.not.ieee_is_nan(fit%llf)) error stop 'Tweedie density unavailable'
+            if (.not.ieee_is_finite(fit%llf)) error stop 'Tweedie likelihood missing'
         end if
         call check([fit%regularization%objective,fit%regularization%penalty],stats(4:5),'penalized objective')
         if (size(fit%regularization%selected)/=m) error stop 'selected dimension'

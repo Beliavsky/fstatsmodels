@@ -21,4 +21,18 @@ program treatment_effects_example
     if (fit%status/=0) error stop 'AIPW example failed'
     print '(a,f12.6)', 'AIPW average treatment effect: ',fit%ate
     print '(a,2f12.6)', 'Potential-outcome means: ',fit%pom0,fit%pom1
+    if (.not.fit%inference_valid) error stop trim(fit%inference_message)
+    print '(a,3f12.6)', 'Known-propensity standard errors: ',fit%bse
+    fit=teffects_fit(y,x,treatment,'aipw',propensity_exog=z)
+    if (fit%status/=0.or..not.fit%inference_valid) error stop 'Fitted-propensity AIPW failed'
+    print '(a,3f12.6)', 'Joint GMM standard errors: ',fit%bse
+    print '(a,3f12.6)', 'P-values: ',fit%pvalues
+    print '(a,6f12.6)', '95% interval lower, upper: ',fit%conf_int()
+    ! Treated population with explicitly chosen clipping bounds.
+    fit=teffects_fit(y,x,treatment,'aipw_wls',propensity_exog=z, &
+        effect_group=1,ps_bounds=[0.4_dp,0.6_dp])
+    if (fit%status/=0.or..not.fit%inference_valid) error stop 'Clipped ATT example failed'
+    print '(a,f12.6)', 'AIPW-WLS ATT: ',fit%ate
+    print '(a,3f12.6)', 'ATT and POM standard errors: ',fit%bse
+    print '(a,2i6)', 'Clipped lower and upper counts: ',fit%n_clipped_lower,fit%n_clipped_upper
 end program treatment_effects_example

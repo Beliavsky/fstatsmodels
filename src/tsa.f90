@@ -1,6 +1,32 @@
 ! SPDX-License-Identifier: MIT
 ! Selected univariate time-series tools inspired by statsmodels.tsa.stattools.
 module statsmodels_tsa
+    use statsmodels_filters, only : hpfilter, filter_results
+    use statsmodels_local_projections, only : local_projections_fit, local_projections_results, &
+        lp_success, lp_invalid, lp_rank_deficient, lp_numerical
+    use statsmodels_martingale_difference, only : lagged_mddm_fit, lagged_mddm_results, &
+        mddm_select_rank, mddm_rank_selection, lagged_mddm_rank_fit, mddm_rank_results, &
+        mdd_success, mdd_invalid, mdd_degenerate, mdd_budget, mdd_eigen_failure, &
+        partial_mdd_statistics, partial_mdd_test, partial_mdd_results, partial_mdd_test_results, &
+        vmddm_fit, vmddm_results, lagged_vmddm_fit, lagged_vmddm_results, &
+        vecvmddm_fit, lagged_vecvmddm_fit, vecvmddm_results, cuc_fit, cuc_results, &
+        cuc_joint_diagonalize, cuc_diagonalization_results, mddm_test, mddm_test_results, &
+        linmdd_test, linmdd_test_results, lagged_mddm_test, lagged_mddm_test_results, &
+        var_mddm_test, mddm_refit_test, mddm_refit_results, mddm_mean_refit, mdd_refit_failure, &
+        mddm_select_lag, mddm_lag_selection
+    use statsmodels_multiple_breaks, only : bai_perron_fit, multiple_break_results, &
+        bp_success, bp_invalid, bp_infeasible, bp_numerical, bp_budget
+    use statsmodels_long_memory_diagnostics, only : lo_rs_test, rescaled_range, rs_limit_cdf, rs_limit_sf, &
+        variance_ratio_test, detrended_fluctuation_analysis, rescaled_range_results, variance_ratio_results, &
+        dfa_results, lmd_success, lmd_invalid, lmd_degenerate, lmd_numerical, lmd_budget, &
+        chow_denning_test, chow_denning_results, maximum_modulus_sf, &
+        wright_variance_ratio_test, wright_vr_results, automatic_variance_ratio_test, &
+        automatic_vr_results, quadratic_spectral_kernel, &
+        automatic_portmanteau_test, automatic_portmanteau_results, &
+        generalized_spectral_test, generalized_spectral_results, &
+        multivariate_spectral_test, multivariate_spectral_results, &
+        spectral_independence_test, spectral_independence_results, &
+        dominguez_lobato_test, dominguez_lobato_results
     use statsmodels_arfima, only : fractional_filter, fractional_difference, fractional_integrate, &
         arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
         arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
@@ -33,6 +59,7 @@ module statsmodels_tsa
         lag_polynomial_results, lag_polynomial_sparse, &
         deconvolve, deconvolve_result, deconvolve_values, deconvolution_results, &
         ar2arma, ar2arma_values, ar2arma_results
+    use statsmodels_innovations_estimator, only : innovations, innovations_ma_fit, innovations_estimation_results
     use statsmodels_innovations, only : innovations_algo, innovations_algo_values, &
         innovations_filter, innovations_results
     use statsmodels_crosscorr, only : ccovf, ccf, ccf_result, ccf_results
@@ -45,12 +72,37 @@ module statsmodels_tsa
     use statsmodels_regression, only : regression_results, ols
     implicit none
     private
+    public :: hpfilter, filter_results
+    public :: local_projections_fit, local_projections_results, &
+        lp_success, lp_invalid, lp_rank_deficient, lp_numerical
+    public :: bai_perron_fit, multiple_break_results, bp_success, bp_invalid, bp_infeasible, bp_numerical, bp_budget
+    public :: chow_denning_test, chow_denning_results, maximum_modulus_sf
+    public :: wright_variance_ratio_test, wright_vr_results, automatic_variance_ratio_test, &
+        automatic_vr_results, quadratic_spectral_kernel, &
+        automatic_portmanteau_test, automatic_portmanteau_results, &
+        generalized_spectral_test, generalized_spectral_results, &
+        multivariate_spectral_test, multivariate_spectral_results, &
+        spectral_independence_test, spectral_independence_results, &
+        dominguez_lobato_test, dominguez_lobato_results
+    public :: lo_rs_test, rescaled_range, rs_limit_cdf, rs_limit_sf, variance_ratio_test, &
+        detrended_fluctuation_analysis, rescaled_range_results, variance_ratio_results, dfa_results, &
+        lmd_success, lmd_invalid, lmd_degenerate, lmd_numerical, lmd_budget
     public :: fractional_filter, fractional_difference, fractional_integrate, &
         arfima_filter, arfima_simulate, arfima_impulse_response, arfima_forecast, arfima_acovf, arfima_acf, &
         arfima_spectrum, fractional_periodogram, gph_fit, local_whittle_fit, arfima_whittle_fit, &
         arfima_filter_results, arfima_forecast_results, fractional_periodogram_results, long_memory_results, &
         arfima_success, arfima_invalid, arfima_numerical, arfima_budget
     integer, parameter :: dp = real64
+    public :: lagged_mddm_fit, lagged_mddm_results, mdd_success, mdd_invalid, mdd_budget, mdd_eigen_failure
+    public :: mddm_select_rank, mddm_rank_selection, lagged_mddm_rank_fit, mddm_rank_results
+    public :: mdd_degenerate
+    public :: partial_mdd_statistics, partial_mdd_test, partial_mdd_results, partial_mdd_test_results
+    public :: vmddm_fit, vmddm_results, lagged_vmddm_fit, lagged_vmddm_results, &
+        vecvmddm_fit, lagged_vecvmddm_fit, vecvmddm_results, cuc_fit, cuc_results, &
+        cuc_joint_diagonalize, cuc_diagonalization_results, mddm_test, mddm_test_results, &
+        linmdd_test, linmdd_test_results, lagged_mddm_test, lagged_mddm_test_results, &
+        var_mddm_test, mddm_refit_test, mddm_refit_results, mddm_mean_refit, mdd_refit_failure, &
+        mddm_select_lag, mddm_lag_selection
     public :: armax_gls_fit, armax_gls_results
     public :: acf, acovf, pacf_yw, pccf, pccf_result, pccf_results, &
         ccovf, ccf, ccf_result, ccf_results, acorr_ljungbox, durbin_watson
@@ -75,6 +127,7 @@ module statsmodels_tsa
     public :: lag_polynomial_results, lag_polynomial_sparse
     public :: deconvolve, deconvolve_result, deconvolve_values, deconvolution_results
     public :: ar2arma, ar2arma_values, ar2arma_results
+    public :: innovations, innovations_ma_fit, innovations_estimation_results
     public :: innovations_algo, innovations_algo_values, innovations_filter, innovations_results
     public :: breakvar_heteroskedasticity_test, breakvar_results, breakvar_matrix_results
     public :: block_jackknife, block_jackknife_scalar, block_jackknife_vector

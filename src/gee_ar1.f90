@@ -1,33 +1,39 @@
 ! SPDX-License-Identifier: MIT
-! GEE with an AR(1) working correlation, matching the grid=True
-! statsmodels.genmod.cov_struct.Autoregressive method-of-moments update.
+! Grid and nongrid AR(1) GEE. Nongrid uses weighted pairwise nonlinear
+! least squares for the association parameter (Rosner and Munoz, 1988).
 !
 ! Independently written Fortran implementation; statsmodels is BSD-3-Clause.
 module statsmodels_gee_ar1
     use, intrinsic :: iso_fortran_env, only : real64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
     use statsmodels_gee, only : gee_results, gee_cov_type_valid, gee_md_begin, gee_md_add, gee_select_covariance, &
-        nested_sort, gee_prepare_precision_weights, gee_weighted_pearson_scale
+        nested_sort, gee_prepare_precision_weights, gee_weighted_pearson_scale, &
+        gee_working, gee_positive_start, gee_extended_log_family, gee_positive_family, gee_family_parameters_valid
     implicit none
     private
     integer, parameter :: dp=real64
-    public :: gee_ar1_fit, gee_ar1_pearson_correlation
+    public :: gee_ar1_fit, gee_ar1_pearson_correlation, ar1_matrices
 
 contains
 
-    function gee_ar1_fit(y,x,groups,family,offset,max_iter,tol,cov_type,weights) result(res)
-        !! Generalized estimating equations with grid-based AR(1) working dependence.
+    function gee_ar1_fit(y,x,groups,family,offset,max_iter,tol,cov_type,weights,alpha,var_power, &
+            time,statsmodels_compat) result(res)
+        !! With no time argument, retain grid-based AR(1). With time, estimate
+        !! nonnegative association by pairwise weighted nonlinear least squares.
         !! Observations in each group are ordered as encountered in the input.
         !! The design matrix must contain its own intercept, if required.
         real(dp), intent(in) :: y(:)            !! responses, length n
         real(dp), intent(in) :: x(:,:)          !! design matrix, (n,p)
         integer, intent(in) :: groups(:)        !! cluster labels, length n
-        character(len=*), intent(in), optional :: family !! gaussian/binomial/poisson
+        character(len=*), intent(in), optional :: family !! any of the seven GEE families
         real(dp), intent(in), optional :: offset(:)      !! fixed link offsets, length n
         integer, intent(in), optional :: max_iter        !! maximum iterations, default 200
         real(dp), intent(in), optional :: tol            !! coefficient/correlation tolerance, default 1e-9
         character(len=*), intent(in), optional :: cov_type !! robust, naive or bias_reduced
         real(dp), intent(in), optional :: weights(:) !! positive precision weights
+        real(dp), intent(in), optional :: alpha,var_power !! fixed NB2 alpha and Tweedie variance power
+        real(dp), intent(in), optional :: time(:) !! strictly increasing within each cluster
+        logical, intent(in), optional :: statsmodels_compat !! use index-distance covariance as in upstream 0.14.6
         type(gee_results) :: res
         real(dp), allocatable :: off(:), beta(:), mu(:), variance(:), deriv(:), z(:)
         real(dp), allocatable :: bread(:,:), score(:), delta(:), invbread(:,:), meat(:,:)
@@ -35,13 +41,22 @@ contains
         real(dp), allocatable :: w(:),rootw(:),xs(:,:),ys(:),scl(:)
         integer :: n,p,ng,i,j,it,maxit
         real(dp) :: rho,rnew,step,tolerance,wmean
-        logical :: ok,done
+        logical :: ok,done,compat
+        real(dp), allocatable :: times(:), precision_time(:), distances(:)
+        integer, allocatable :: later(:),earlier(:)
+        integer :: k,g,lo,hi,l,npairs
         n=size(y)
         p=size(x,2)
         res%nobs=n
         if (.not. gee_cov_type_valid(res,cov_type)) return
         res%cov_struct='autoregressive'
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
         if (n<4 .or. p<1 .or. p>=n .or. size(x,1)/=n .or. size(groups)/=n) then
             res%message='Require y(n), x(n,p), groups(n), n>p and n>=4'
             return
@@ -61,6 +76,16 @@ contains
         case ('poisson')
             if (any(y<0.0_dp) .or. any(abs(y-anint(y))>1.0e-12_dp)) then
                 res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian GEE require positive responses'
+                return
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.maxval(y)<=0.0_dp) then
+                res%message='NB2 and Tweedie GEE require nonnegative, not all-zero responses'
                 return
             end if
         case default
@@ -106,6 +131,53 @@ contains
             res%message='AR(1) GEE requires repeated observations per cluster'
             return
         end if
+        compat=.false.
+        if (present(statsmodels_compat)) compat=statsmodels_compat
+        if (present(time)) then
+            res%ar1_nogrid=.true.
+            res%message='Nongrid AR(1) requires finite time(n) and strictly increasing within-cluster times'
+            if (size(time)/=n) return
+            if (.not.all(ieee_is_finite(time))) return
+            if (maxval(abs(time))>1.0e100_dp) return
+            times=time(ord)
+            npairs=0
+            do g=1,ng
+                lo=first(g)
+                hi=first(g+1)-1
+                if (any(times(lo+1:hi)<=times(lo:hi-1))) return
+                ! Explicit quadratic pair-storage limit, avoiding integer overflow.
+                if (real(hi-lo+1,dp)*real(hi-lo,dp)/2.0_dp>real(2000000-npairs,dp)) then
+                    res%message='Nongrid AR(1) exceeds two million within-cluster pairs'
+                    return
+                end if
+                npairs=npairs+(hi-lo+1)*(hi-lo)/2
+            end do
+            if (.not.compat) then
+                res%message='Nongrid AR(1) time gaps must be at least 1e-8 for distance covariance'
+                do g=1,ng
+                    lo=first(g)
+                    hi=first(g+1)-1
+                    if (any(times(lo+1:hi)-times(lo:hi-1)<1.0e-8_dp)) return
+                end do
+                precision_time=times
+                res%ar1_time=time
+            end if
+            allocate(distances(npairs),later(npairs),earlier(npairs))
+            k=0
+            do g=1,ng
+                do i=first(g),first(g+1)-1
+                    do l=first(g),i-1
+                        k=k+1
+                        distances(k)=times(i)-times(l)
+                        later(k)=i
+                        earlier(k)=l
+                    end do
+                end do
+            end do
+        else if (compat) then
+            res%message='statsmodels_compat requires nongrid time values'
+            return
+        end if
         if (.not.gee_prepare_precision_weights(res,weights,ord,w,rootw,wmean)) return
         allocate(xs(n,p),ys(n),scl(p))
         ys=y(ord)
@@ -125,34 +197,58 @@ contains
         allocate(beta(p),mu(n),variance(n),deriv(n),z(n), &
                  bread(p,p),score(p),delta(p),invbread(p,p),meat(p,p))
         beta=0.0_dp
+        if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(ys,xs,off,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize positive-response AR(1) GEE'
+                return
+            end if
+        end if
         rho=0.0_dp
         done=.false.
         do it=1,maxit
-            call ar1_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok)
+            call gee_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok,res%alpha,res%var_power)
             if (.not. ok) then
                 res%message='Invalid GEE predictor or variance'
                 return
             end if
-            call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score)
+            call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score,time=precision_time)
             call ar1_linear_solve(bread,score,delta,ok)
             if (.not. ok) then
                 res%message='Singular AR(1) GEE sensitivity matrix'
                 return
             end if
             step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+            if (gee_extended_log_family(res%family)) &
+                step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(xs,delta)))))
             beta=beta+step*delta
-            call ar1_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok)
+            call gee_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok,res%alpha,res%var_power)
             if (.not. ok) then
                 res%message='Invalid AR(1) GEE mean update'
                 return
             end if
-            rnew=ar1_weighted_correlation(z,rootw,first(:ng+1))
+            if (res%ar1_nogrid) then
+                ! As in upstream, the nongrid association update ignores observation weights.
+                if (res%family=='gaussian'.and. &
+                    maxval(abs(z))<=32.0_dp*epsilon(1.0_dp)*max(maxval(abs(ys)),maxval(abs(off)))) then
+                    rnew=0.0_dp
+                    ok=.true.
+                else
+                    call ar1_nogrid_update(z,distances,later,earlier,rho,rnew,ok)
+                end if
+                if (.not.ok) then
+                    res%message='Nongrid AR(1) association minimization failed to bracket an interior solution'
+                    return
+                end if
+            else
+                rnew=ar1_weighted_correlation(z,rootw,first(:ng+1))
+            end if
             if (res%family=='gaussian') then
                 if (maxval(abs(z))<=32.0_dp*epsilon(1.0_dp)*max(maxval(abs(ys)),maxval(abs(off)))) rnew=0.0_dp
             end if
             ! Keep the precision matrix well-conditioned, especially with
             ! few clusters or residuals that are almost perfectly correlated.
-            rnew=max(-0.98_dp,min(0.98_dp,rnew))
+            if (.not.res%ar1_nogrid) rnew=max(-0.98_dp,min(0.98_dp,rnew))
             res%iterations=it
             if (maxval(abs(step*delta))<tolerance .and. &
                 abs(rnew-rho)<max(tolerance,1.0e-10_dp)) then
@@ -162,12 +258,12 @@ contains
             end if
             rho=rnew
         end do
-        call ar1_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok)
+        call gee_working(ys,xs,off,beta,res%family,mu,variance,deriv,z,ok,res%alpha,res%var_power)
         if (.not. ok) then
             res%message='Invalid final AR(1) GEE fitted means'
             return
         end if
-        call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score,meat)
+        call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score,meat,time=precision_time)
         call ar1_inverse(bread,invbread,ok)
         if (.not. ok) then
             res%message='Singular final AR(1) GEE information matrix'
@@ -178,7 +274,7 @@ contains
         res%fittedvalues(ord)=mu
         res%dep_params=rho
         res%scale=1.0_dp
-        if (res%family=='gaussian') res%scale=gee_weighted_pearson_scale(z,w,p)
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) res%scale=gee_weighted_pearson_scale(z,w,p)
         res%cov_naive=res%scale*invbread/wmean
         res%cov_robust=matmul(matmul(invbread,meat),invbread)
         res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
@@ -209,7 +305,8 @@ contains
                 real(dp) :: total(p,p)
                 total=bread
                 call gee_md_begin(res,p)
-                call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score,md_total=total,md=res)
+                call ar1_matrices(xs,variance,deriv*rootw,z*rootw,first(:ng+1),rho,bread,score, &
+                    md_total=total,md=res,time=precision_time)
             end block
         end if
         call gee_select_covariance(res,scl)
@@ -269,44 +366,148 @@ contains
         if (lag0>tiny(lag0)) rho=lag1/lag0
     end function gee_ar1_pearson_correlation
 
-    subroutine ar1_working(y,x,offset,beta,family,mu,v,dmu,z,ok)
-        real(dp), intent(in) :: y(:)          !! observed responses (n)
-        real(dp), intent(in) :: x(:,:)        !! design matrix (n,p)
-        real(dp), intent(in) :: offset(:)     !! linear offsets (n)
-        real(dp), intent(in) :: beta(:)       !! coefficients (p)
-        character(len=*), intent(in) :: family !! Gaussian, binomial, or Poisson
-        real(dp), intent(out) :: mu(:)       !! fitted means (n)
-        real(dp), intent(out) :: v(:)        !! response variance function (n)
-        real(dp), intent(out) :: dmu(:)      !! mean derivative by link (n)
-        real(dp), intent(out) :: z(:)        !! Pearson residuals (n)
-        logical, intent(out) :: ok          !! valid finite working moments
-        real(dp) :: eta(size(y))
-        eta=matmul(x,beta)+offset
-        ok=.false.
-        if (.not. all(ieee_is_finite(eta))) return
-        select case (trim(family))
-        case ('gaussian')
-            mu=eta
-            v=1.0_dp
-            dmu=1.0_dp
-        case ('binomial')
-            eta=max(-30.0_dp,min(30.0_dp,eta))
-            mu=1.0_dp/(1.0_dp+exp(-eta))
-            v=max(1.0e-12_dp,mu*(1.0_dp-mu))
-            dmu=mu*(1.0_dp-mu)
-        case ('poisson')
-            if (maxval(eta)>30.0_dp) return
-            mu=exp(max(-30.0_dp,eta))
-            v=max(1.0e-12_dp,mu)
-            dmu=mu
-        case default
-            return
-        end select
-        z=(y-mu)/sqrt(v)
-        ok=all(ieee_is_finite(z))
-    end subroutine ar1_working
 
-    subroutine ar1_matrices(x,v,dmu,z,first,rho,bread,score,meat,md_total,md)
+    elemental function one_minus_exp(x) result(v)
+        real(dp), intent(in) :: x
+        real(dp) :: v
+        if (x<1.0e-4_dp) then
+            v=x*(1.0_dp-x*(0.5_dp-x*(1.0_dp/6.0_dp-x/24.0_dp)))
+        else
+            v=1.0_dp-exp(-x)
+        end if
+    end function one_minus_exp
+
+    subroutine ar1_nogrid_update(z,dist,later,earlier,old,rho,ok)
+        !! Weighted pairwise least squares. The common (1-old**2) factor
+        !! cancels. Subtract the constant objective at zero for stable comparisons.
+        real(dp), intent(in) :: z(:),dist(:),old
+        integer, intent(in) :: later(:),earlier(:)
+        real(dp), intent(out) :: rho
+        logical, intent(out) :: ok
+        real(dp), allocatable :: w(:),a(:),b(:)
+        real(dp) :: normz
+        real(dp) :: lo,hi,mid,fmid,x1,x2,f1,f2,g1,g2,gm
+        real(dp), parameter :: golden=0.6180339887498948482_dp
+        integer :: it
+        rho=0.0_dp
+        ok=.false.
+        normz=maxval(abs(z))
+        if (normz<=tiny(normz)) then
+            ok=.true.
+            return
+        end if
+        allocate(w(size(dist)),a(size(dist)),b(size(dist)))
+        if (old==0.0_dp) then
+            w=1.0_dp
+        else
+            w=1.0_dp/one_minus_exp(-2.0_dp*log(old)*dist)
+        end if
+        if (.not.all(ieee_is_finite(w))) return
+        w=w/maxval(w)
+        w=w/sum(w)
+        a=w*(z(earlier)/normz)**2
+        b=w*(z(earlier)/normz)*(z(later)/normz)
+        lo=0.0_dp
+        mid=0.5_dp
+        fmid=objective(mid)
+        do while(fmid>0.0_dp)
+            mid=0.5_dp*mid
+            if (mid<1.0e-8_dp) then
+                ok=.true.
+                return
+            end if
+            fmid=objective(mid)
+        end do
+        hi=0.75_dp
+        do while(objective(hi)<fmid)
+            lo=mid
+            mid=hi
+            fmid=objective(mid)
+            hi=0.5_dp*(1.0_dp+hi)
+            if (hi>1.0_dp-1.0e-6_dp) return
+        end do
+        ! A derivative root is more accurate than a difference of nearly
+        ! equal objective values. First locate the basin by golden search.
+        x1=hi-golden*(hi-lo)
+        x2=lo+golden*(hi-lo)
+        f1=objective(x1)
+        f2=objective(x2)
+        do it=1,100
+            if (hi-lo<1.0e-7_dp) exit
+            if (f1>f2) then
+                lo=x1
+                x1=x2
+                f1=f2
+                x2=lo+golden*(hi-lo)
+                f2=objective(x2)
+            else
+                hi=x2
+                x2=x1
+                f2=f1
+                x1=hi-golden*(hi-lo)
+                f1=objective(x1)
+            end if
+        end do
+        ! Expand slightly around the numerical minimizer to bracket the
+        ! derivative. The derivative is with respect to log(rho).
+        mid=0.5_dp*(lo+hi)
+        lo=max(1.0e-12_dp,mid-1.0e-5_dp)
+        hi=min(1.0_dp-1.0e-8_dp,mid+1.0e-5_dp)
+        g1=gradient(lo)
+        g2=gradient(hi)
+        if (g1<=0.0_dp.and.g2>=0.0_dp) then
+            do it=1,60
+                mid=0.5_dp*(lo+hi)
+                gm=gradient(mid)
+                if (gm>0.0_dp) then
+                    hi=mid
+                else
+                    lo=mid
+                end if
+                if (hi-lo<2.0e-13_dp) exit
+            end do
+            mid=0.5_dp*(lo+hi)
+        end if
+        rho=mid
+        if (rho<1.0e-8_dp.or.objective(rho)>0.0_dp) rho=0.0_dp
+        ok=ieee_is_finite(rho)
+    contains
+        function objective(r) result(f)
+            real(dp), intent(in) :: r
+            real(dp) :: f,q(size(dist))
+            q=r**dist
+            f=sum(q*(a*q-2.0_dp*b))
+        end function objective
+        function gradient(r) result(f)
+            real(dp), intent(in) :: r
+            real(dp) :: f,q(size(dist))
+            q=r**dist
+            f=sum(dist*q*(a*q-b))
+        end function gradient
+    end subroutine ar1_nogrid_update
+
+    subroutine ar1_distance_precision(x,rho,time,result)
+        !! For increasing scalar times, the exponential correlation is
+        !! Markov: whiten each adjacent innovation, then apply its transpose.
+        real(dp), intent(in) :: x(:),rho,time(:)
+        real(dp), intent(out) :: result(:)
+        real(dp) :: r,den,innovation,logr
+        integer :: i
+        result=x
+        if (rho==0.0_dp.or.size(x)<2) return
+        logr=log(rho)
+        result=0.0_dp
+        result(1)=x(1)
+        do i=2,size(x)
+            r=exp(logr*(time(i)-time(i-1)))
+            den=one_minus_exp(-2.0_dp*logr*(time(i)-time(i-1)))
+            innovation=(x(i)-r*x(i-1))/den
+            result(i)=innovation
+            result(i-1)=result(i-1)-r*innovation
+        end do
+    end subroutine ar1_distance_precision
+
+    subroutine ar1_matrices(x,v,dmu,z,first,rho,bread,score,meat,md_total,md,time)
         !! Accumulate D_g' R_g^-1 D_g and D_g' R_g^-1 z_g using AR(1)
         !! tridiagonal inverse, without constructing dense cluster matrices.
         real(dp), intent(in) :: x(:,:)       !! design matrix (n,p)
@@ -320,6 +521,7 @@ contains
         real(dp), intent(out), optional :: meat(:,:) !! sandwich meat (p,p)
         real(dp), intent(in), optional :: md_total(:,:)
         class(gee_results), intent(inout), optional :: md
+        real(dp), intent(in), optional :: time(:)
         real(dp) :: bg(size(x,2),size(x,2))
         real(dp), allocatable :: d(:,:), rd(:,:), zz(:), rz(:)
         real(dp) :: sg(size(score))
@@ -338,10 +540,17 @@ contains
                 d(:,j)=x(lo:hi,j)*dmu(lo:hi)/sqrt(v(lo:hi))
             end do
             zz=z(lo:hi)
-            call ar1_precision_multiply(zz,rho,rz)
-            do j=1,p
-                call ar1_precision_multiply(d(:,j),rho,rd(:,j))
-            end do
+            if (present(time)) then
+                call ar1_distance_precision(zz,rho,time(lo:hi),rz)
+                do j=1,p
+                    call ar1_distance_precision(d(:,j),rho,time(lo:hi),rd(:,j))
+                end do
+            else
+                call ar1_precision_multiply(zz,rho,rz)
+                do j=1,p
+                    call ar1_precision_multiply(d(:,j),rho,rd(:,j))
+                end do
+            end if
             bg=matmul(transpose(d),rd)
             bread=bread+bg
             sg=matmul(transpose(d),rz)

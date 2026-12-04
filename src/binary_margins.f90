@@ -1,5 +1,5 @@
 ! SPDX-License-Identifier: MIT
-! Binary logit/probit and log-mean marginal effects with analytical delta-method inference.
+! Binary and generalized linear mean marginal effects with analytical delta-method inference.
 ! Independent implementation of the mathematical definitions in statsmodels.
 module statsmodels_binary_margins
     use, intrinsic :: iso_fortran_env, only: real64
@@ -11,7 +11,8 @@ module statsmodels_binary_margins
     private
     integer, parameter :: dp=real64
     public :: binary_marginal_effects, binary_marginal_effects_results
-    public :: count_mean_marginal_effects
+    public :: count_mean_marginal_effects, glm_mean_marginal_effects
+    public :: glm_link_derivatives ! Shared inverse-link derivatives for GLM diagnostics
     public :: link_derivatives ! Shared stable binary-link derivatives for likelihoods
 
     type :: binary_marginal_effects_results
@@ -19,7 +20,7 @@ module statsmodels_binary_margins
         character(len=160) :: message='Not evaluated'
         character(len=8) :: at='overall'
         character(len=4) :: method='dydx'
-        character(len=6) :: link='logit'
+        character(len=20) :: link='logit'
         real(dp) :: alpha=0.05_dp
         logical :: has_inference=.false.
         integer, allocatable :: regressor_index(:), regressor_type(:)
@@ -27,9 +28,13 @@ module statsmodels_binary_margins
         real(dp), allocatable :: jacobian(:,:), margeff_cov(:,:)
         real(dp), allocatable :: margeff_se(:), zvalues(:), pvalues(:), lower(:), upper(:)
     end type binary_marginal_effects_results
+
+    interface glm_mean_marginal_effects
+        module procedure binary_marginal_effects
+    end interface
 contains
     function binary_marginal_effects(params,x,link,cov_params,inserted_intercept,at,method,dummy,count, &
-        atexog,alpha,offset,exposure) result(res)
+        atexog,alpha,offset,exposure,positive_mean,probability_mean,nb_alpha,link_power,signed_inverse) result(res)
         !! x is the reference design (used to classify variables); atexog sets evaluation rows.
         real(dp), intent(in) :: params(:)
         real(dp), intent(in) :: x(:,:)
@@ -43,6 +48,10 @@ contains
         real(dp), intent(in), optional :: atexog(:,:)
         real(dp), intent(in), optional :: alpha
         real(dp), intent(in), optional :: offset(:), exposure(:)
+        logical, intent(in), optional :: positive_mean !! Require positive identity/square-root-link mean
+        logical, intent(in), optional :: probability_mean !! Constrain binomial identity/log means to (0,1)
+        real(dp), intent(in), optional :: nb_alpha, link_power !! Fixed NB2 alpha and power-link exponent
+        logical, intent(in), optional :: signed_inverse !! Permit negative inverse-link means (Gaussian)
         type(binary_marginal_effects_results) :: res
         real(dp), allocatable :: reference(:,:), design(:,:), row(:), tmp(:), row0(:), row1(:), &
             effect(:), jac(:,:), cov(:,:), intermediate(:,:), fixed(:)
@@ -52,12 +61,44 @@ contains
         real(dp) :: fac,step,critical,variance,roundoff,nan,invn,lower,upper,eta,eta0,eta1, &
             val,der,curv,val0,val1,der0,der1,unused,delta,diff,high
         character(len=:), allocatable :: where_at,transform
+        character(len=20) :: lk
+        logical :: new_link, positive, probability
+        real(dp) :: a_nb, p_link
 
-        res%message='Need finite coefficients and logit, probit or log link'
+        res%message='Need finite coefficients and a supported GLM link'
         k=size(params)
         if (k<1.or..not.all(ieee_is_finite(params))) return
-        if (link/='logit'.and.link/='probit'.and.link/='log') return
-        res%link=link
+        select case(trim(link))
+        case('logit','probit','log','sqrt','cloglog','loglog','cauchit','logc','negative_binomial','power')
+            lk=link
+        case('cauchy')
+            lk='cauchit'
+        case('log-complement','log_complement')
+            lk='logc'
+        case('identity','ident')
+            lk='ident'
+        case('inverse','inverse_power','inv')
+            lk='inv'
+        case('inverse_squared','invsq')
+            lk='invsq'
+        case default
+            return
+        end select
+        new_link=lk/='logit'.and.lk/='probit'.and.lk/='log'
+        res%link=lk
+        positive=.false.
+        if (present(positive_mean)) positive=positive_mean
+        probability=.false.
+        if (present(probability_mean)) probability=probability_mean
+        a_nb=1.0_dp; p_link=1.0_dp
+        if (present(nb_alpha)) a_nb=nb_alpha
+        if (present(link_power)) p_link=link_power
+        if (lk=='negative_binomial') then
+            if (.not.ieee_is_finite(a_nb).or.a_nb<=0.0_dp) return
+        end if
+        if (lk=='power') then
+            if (.not.ieee_is_finite(p_link).or.p_link==0.0_dp) return
+        end if
         inserted=.false.
         if (present(inserted_intercept)) inserted=inserted_intercept
         res%message='Invalid marginal-effect evaluation option or transformation'
@@ -117,7 +158,7 @@ contains
             fixed=offset
         end if
         if (present(exposure)) then
-            if (link/='log') return
+            if (lk/='log'.or.probability) return
             if (size(exposure)/=n.or..not.all(ieee_is_finite(exposure))) return
             if (any(exposure<=0.0_dp)) return
             fixed=fixed+log(exposure)
@@ -157,11 +198,13 @@ contains
         do i=1,n
             row=design(i,:)
             eta=dot_product(row,params)+fixed(i)
-            if (.not.valid_eta(eta,link)) return
-            if (link=='log'.and..not.logy) then
+            if (.not.valid_evaluation(eta)) return
+            if (positive.and.(lk=='ident'.or.lk=='sqrt').and.eta<=0.0_dp) return
+            if (lk=='log'.and..not.logy) then
                 if (eta>log(huge(1.0_dp))) return
             end if
-            call link_derivatives(eta,link,logy,val,der,curv)
+            call glm_link_derivatives(eta,lk,logy,val,der,curv,a_nb,p_link)
+            if (new_link.and..not.all(ieee_is_finite([val,der,curv]))) return
             do v=1,r
                 h=indices(v)
                 if (kinds(v)==0) then
@@ -179,8 +222,9 @@ contains
                         row0(h)=row(h)-1.0_dp; row1(h)=row(h)+1.0_dp; step=0.5_dp
                     end if
                     eta0=dot_product(row0,params)+fixed(i); eta1=dot_product(row1,params)+fixed(i)
-                    if (.not.valid_eta(eta0,link).or..not.valid_eta(eta1,link)) return
-                    if (link=='log') then
+                    if (.not.valid_evaluation(eta0).or..not.valid_evaluation(eta1)) return
+                    if (positive.and.(lk=='ident'.or.lk=='sqrt').and.min(eta0,eta1)<=0.0_dp) return
+                    if (lk=='log') then
                         ! Use the known predictor difference rather than subtracting large offsets.
                         delta=params(h)*(row1(h)-row0(h))
                         if (.not.ieee_is_finite(delta)) return
@@ -204,11 +248,17 @@ contains
                         end if
                         cycle
                     end if
-                    call link_derivatives(eta0,link,logy,val0,der0,unused)
-                    call link_derivatives(eta1,link,logy,val1,der1,unused)
-                    if (.not.logy.and.min(eta0,eta1)>0.0_dp) then
+                    if (lk=='ident'.and..not.logy) then
+                        effect(v)=step*params(h)*(row1(h)-row0(h))
+                        if (.not.per_obs) jac(v,h)=jac(v,h)+invn*step*(row1(h)-row0(h))
+                        cycle
+                    end if
+                    call glm_link_derivatives(eta0,lk,logy,val0,der0,unused,a_nb,p_link)
+                    call glm_link_derivatives(eta1,lk,logy,val1,der1,unused,a_nb,p_link)
+                    if (.not.all(ieee_is_finite([val0,val1,der0,der1]))) return
+                    if (.not.new_link.and..not.logy.and.min(eta0,eta1)>0.0_dp) then
                         ! Difference of complementary tails, avoiding subtraction from one.
-                        effect(v)=step*(inflation_probability(-eta0,link)-inflation_probability(-eta1,link))
+                        effect(v)=step*(inflation_probability(-eta0,lk)-inflation_probability(-eta1,lk))
                     else
                         effect(v)=step*(val1-val0)
                     end if
@@ -259,6 +309,20 @@ contains
             end if
         end do
         res%has_inference=.true.; res%status=0; res%message='OK'
+    contains
+        pure logical function valid_evaluation(t) result(ok)
+            real(dp), intent(in) :: t
+            ok=valid_glm_eta(t,lk,logy)
+            if (present(signed_inverse)) then
+                if (signed_inverse.and.lk=='inv'.and..not.logy.and..not.positive.and..not.probability) &
+                    ok=ieee_is_finite(t).and.t/=0.0_dp
+            end if
+            if (.not.ok) return
+            if (probability) then
+                if (lk=='ident') ok=t>0.0_dp.and.t<1.0_dp
+                if (lk=='log') ok=t<0.0_dp
+            end if
+        end function valid_evaluation
     end function binary_marginal_effects
 
     function count_mean_marginal_effects(params,x,cov_params,inserted_intercept,at,method,dummy,count, &
@@ -301,6 +365,109 @@ contains
         ok=ieee_is_finite(t)
         if (link=='probit') ok=ok.and.abs(t)<sqrt(huge(1.0_dp))
     end function valid_eta
+
+    pure logical function valid_glm_eta(t,link,logy) result(ok)
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        logical, intent(in) :: logy
+        ok=valid_eta(t,link)
+        if (.not.ok) return
+        select case(link)
+        case('inv','invsq','power')
+            ok=t>0.0_dp
+        case('negative_binomial','logc')
+            ok=t<0.0_dp
+        case('cloglog')
+            ok=t<=log(-log(epsilon(1.0_dp)))
+        case('loglog')
+            ok=-t<log(-log(tiny(1.0_dp)))
+        case('sqrt')
+            ok=t>=0.0_dp
+            if (logy) ok=t>0.0_dp
+        case('ident')
+            if (logy) ok=t>0.0_dp
+        end select
+    end function valid_glm_eta
+
+    pure subroutine glm_link_derivatives(t,link,logy,val,der,curv,nb_alpha,link_power)
+        ! For a power inverse link F(t)=t**a, derivatives of log F(t)
+        ! are a/t and -a/t**2. Use special cases at t=0 and avoid
+        ! unnecessary powers or division in the identity case.
+        real(dp), intent(in) :: t
+        character(len=*), intent(in) :: link
+        logical, intent(in) :: logy
+        real(dp), intent(out) :: val,der,curv
+        real(dp), intent(in) :: nb_alpha,link_power
+        real(dp) :: a,u,q,mu,d1,d2,pi,recip
+        select case(link)
+        case('cloglog','loglog','cauchit','logc','negative_binomial')
+            pi=acos(-1.0_dp)
+            select case(link)
+            case('cloglog')
+                u=exp(t); q=exp(-u); mu=-expm1_safe(-u)
+                d1=u*q; d2=d1*(1.0_dp-u)
+            case('loglog')
+                u=exp(-t); mu=exp(-u); d1=u*mu; d2=d1*(u-1.0_dp)
+                if (logy) then
+                    val=-u; der=u; curv=-u
+                    return
+                end if
+            case('cauchit')
+                if (abs(t)>1.0_dp) then
+                    recip=1.0_dp/t; mu=atan(abs(recip))/pi
+                    if (t>0.0_dp) mu=1.0_dp-mu
+                    d1=recip**2/(pi*(1.0_dp+recip**2)); d2=-2.0_dp*recip*d1/(1.0_dp+recip**2)
+                else
+                    mu=0.5_dp+atan(t)/pi; d1=1.0_dp/(pi*(1.0_dp+t*t)); d2=-2.0_dp*t*d1/(1.0_dp+t*t)
+                end if
+            case('logc')
+                mu=-expm1_safe(t); d1=-exp(t); d2=d1
+            case('negative_binomial')
+                q=-expm1_safe(t); u=exp(t)
+                ! log mean and derivatives avoid cancellation for the canonical link.
+                if (logy) then
+                    val=t-log(nb_alpha)-log(q); der=1.0_dp/q; curv=(u/q)/q
+                    return
+                end if
+                mu=(u/q)/nb_alpha; d1=mu/q; d2=d1*(1.0_dp+u)/q
+            end select
+            if (logy) then
+                if (mu<=0.0_dp) then
+                    val=ieee_value(0.0_dp,ieee_quiet_nan); der=val; curv=val
+                    return
+                end if
+                val=log(mu); der=d1/mu; curv=d2/mu-der*der
+            else
+                val=mu; der=d1; curv=d2
+            end if
+            return
+        case('power')
+            a=1.0_dp/link_power
+        case('ident')
+            a=1.0_dp
+        case('sqrt')
+            a=2.0_dp
+        case('inv')
+            a=-1.0_dp
+        case('invsq')
+            a=-0.5_dp
+        case default
+            call link_derivatives(t,link,logy,val,der,curv)
+            return
+        end select
+        if (logy) then
+            val=a*log(t); der=a/t; curv=-der/t
+        else
+            select case(link)
+            case('ident')
+                val=t; der=1.0_dp; curv=0.0_dp
+            case('sqrt')
+                val=t*t; der=2.0_dp*t; curv=2.0_dp
+            case('inv','invsq','power')
+                val=t**a; der=a*(val/t); curv=(a-1.0_dp)*(der/t)
+            end select
+        end if
+    end subroutine glm_link_derivatives
 
     pure subroutine link_derivatives(t,link,logy,val,der,curv)
         !! Values and first two derivatives of F(t) or log F(t).

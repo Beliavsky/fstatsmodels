@@ -4,7 +4,7 @@
 ! The calibration tables in statsmodels_gof_tables carry their own BSD license.
 module statsmodels_gof
     use, intrinsic :: iso_fortran_env, only : real64
-    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan, ieee_positive_inf
     use statsmodels_gof_tables, only : lilliefors_table_pvalue
     implicit none
     private
@@ -12,7 +12,10 @@ module statsmodels_gof
     real(dp), parameter :: sqrt_two = 1.414213562373095048801688724209698_dp
 
     public :: gof_test_results, lilliefors, kstest_fit, kstest_normal, kstest_exponential
-    public :: normal_ad, anderson_statistic_normal
+    public :: normal_ad, anderson_statistic_normal, chisquare_effectsize
+    interface chisquare_effectsize
+        module procedure chisquare_effectsize_vector, chisquare_effectsize_matrix
+    end interface
 
     type :: gof_test_results
         !! A one-sample goodness-of-fit statistic and calibrated p-value.
@@ -28,6 +31,83 @@ module statsmodels_gof
     end type gof_test_results
 
 contains
+
+    pure real(dp) function chisquare_effectsize_vector(probs0,probs1,correction,cohen) result(e)
+        !! Cohen's goodness-of-fit effect size; optional Pederson-Johnson correction.
+        real(dp), intent(in) :: probs0(:)
+        real(dp), intent(in) :: probs1(:)
+        real(dp), intent(in), optional :: correction(2) ! nobs, df
+        logical, intent(in), optional :: cohen
+        real(dp), allocatable :: p(:), q(:), d(:)
+        real(dp) :: m0, m1, n, df, d2
+        logical :: root
+        e=ieee_value(0.0_dp,ieee_quiet_nan)
+        if (size(probs0)==0 .or. size(probs0)/=size(probs1)) return
+        if (.not.all(ieee_is_finite(probs0)) .or. .not.all(ieee_is_finite(probs1))) return
+        if (any(probs0<0.0_dp) .or. any(probs1<0.0_dp)) return
+        if (present(correction)) then
+            if (.not.all(ieee_is_finite(correction))) return
+            if (correction(1)<=1.0_dp .or. correction(2)<0.0_dp) return
+        end if
+        m0=maxval(probs0); m1=maxval(probs1)
+        if (min(m0,m1)<=0.0_dp) return
+        p=probs0/m0; p=p/sum(p)
+        q=probs1/m1; q=q/sum(q)
+        ! A zero null cell produces an undefined correction, or an infinite
+        ! uncorrected effect if the alternative assigns positive mass there.
+        if (any(p==0.0_dp)) then
+            if (present(correction) .or. any(p==0.0_dp .and. q==0.0_dp)) return
+            e=ieee_value(0.0_dp,ieee_positive_inf); return
+        end if
+        d=q-p
+        d2=sum((d/sqrt(p))**2)
+        if (present(correction)) then
+            n=correction(1); df=correction(2)
+            d2=max(0.0_dp,d2*(n/(n-1.0_dp))-(sum(d/p)+df)/(n-1.0_dp))
+        end if
+        root=.true.
+        if (present(cohen)) root=cohen
+        e=d2
+        if (root) e=sqrt(d2)
+    end function chisquare_effectsize_vector
+
+    pure function chisquare_effectsize_matrix(probs0,probs1,correction,cohen,axis) result(e)
+        !! Native Fortran axis numbering: 1 for columns (default), 2 for rows.
+        real(dp), intent(in) :: probs0(:,:)
+        real(dp), intent(in) :: probs1(:,:)
+        real(dp), intent(in), optional :: correction(2)
+        logical, intent(in), optional :: cohen
+        integer, intent(in), optional :: axis
+        real(dp), allocatable :: e(:)
+        integer :: ax, i, n, i0, i1
+        ax=1
+        if (present(axis)) ax=axis
+        allocate(e(0))
+        select case(ax)
+        case(1)
+            if (size(probs0,1)/=size(probs1,1)) return
+            n=max(size(probs0,2),size(probs1,2))
+            if (min(size(probs0,2),size(probs1,2))==0) return
+            if (size(probs0,2)/=n .and. size(probs0,2)/=1) return
+            if (size(probs1,2)/=n .and. size(probs1,2)/=1) return
+            deallocate(e); allocate(e(n))
+            do i=1,n
+                i0=min(i,size(probs0,2)); i1=min(i,size(probs1,2))
+                e(i)=chisquare_effectsize_vector(probs0(:,i0),probs1(:,i1),correction,cohen)
+            end do
+        case(2)
+            if (size(probs0,2)/=size(probs1,2)) return
+            n=max(size(probs0,1),size(probs1,1))
+            if (min(size(probs0,1),size(probs1,1))==0) return
+            if (size(probs0,1)/=n .and. size(probs0,1)/=1) return
+            if (size(probs1,1)/=n .and. size(probs1,1)/=1) return
+            deallocate(e); allocate(e(n))
+            do i=1,n
+                i0=min(i,size(probs0,1)); i1=min(i,size(probs1,1))
+                e(i)=chisquare_effectsize_vector(probs0(i0,:),probs1(i1,:),correction,cohen)
+            end do
+        end select
+    end function chisquare_effectsize_matrix
 
     function lilliefors(x, dist, pvalmethod) result(out)
         !! Lilliefors two-sided KS test with fitted normal/exponential parameters.

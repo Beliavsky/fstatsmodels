@@ -6,12 +6,36 @@
 module statsmodels_dist_dependence
     use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_quiet_nan, ieee_value
+    use statsmodels_martingale_difference, only : mdd_statistics, mdd_test, mdd_results, mdd_test_results, &
+        mdd_success, mdd_invalid, mdd_degenerate, mdd_budget, &
+        mdd_statistics_fast, mddm_fit, mddm_results, mdd_screen, mdd_screen_results, mdd_eigen_failure, &
+        lagged_mddm_fit, lagged_mddm_results, &
+        mddm_select_rank, mddm_rank_selection, lagged_mddm_rank_fit, mddm_rank_results, &
+        partial_mdd_statistics, partial_mdd_test, partial_mdd_results, partial_mdd_test_results, &
+        vmddm_fit, vmddm_results, lagged_vmddm_fit, lagged_vmddm_results, &
+        vecvmddm_fit, lagged_vecvmddm_fit, vecvmddm_results, cuc_fit, cuc_results, &
+        cuc_joint_diagonalize, cuc_diagonalization_results, mddm_test, mddm_test_results, &
+        linmdd_test, linmdd_test_results, lagged_mddm_test, lagged_mddm_test_results, &
+        var_mddm_test, mddm_refit_test, mddm_refit_results, mddm_mean_refit, mdd_refit_failure, &
+        mddm_select_lag, mddm_lag_selection
     implicit none
     private
     integer, parameter :: dp = real64
     integer(int64), parameter :: rng_modulus = 2147483647_int64
     integer(int64), parameter :: rng_multiplier = 16807_int64
 
+    public :: mdd_statistics, mdd_test, mdd_results, mdd_test_results
+    public :: mdd_success, mdd_invalid, mdd_degenerate, mdd_budget
+    public :: mdd_statistics_fast, mddm_fit, mddm_results, mdd_screen, mdd_screen_results, mdd_eigen_failure
+    public :: lagged_mddm_fit, lagged_mddm_results
+    public :: mddm_select_rank, mddm_rank_selection, lagged_mddm_rank_fit, mddm_rank_results
+    public :: partial_mdd_statistics, partial_mdd_test, partial_mdd_results, partial_mdd_test_results
+    public :: vmddm_fit, vmddm_results, lagged_vmddm_fit, lagged_vmddm_results, &
+        vecvmddm_fit, lagged_vecvmddm_fit, vecvmddm_results, cuc_fit, cuc_results, &
+        cuc_joint_diagonalize, cuc_diagonalization_results, mddm_test, mddm_test_results, &
+        linmdd_test, linmdd_test_results, lagged_mddm_test, lagged_mddm_test_results, &
+        var_mddm_test, mddm_refit_test, mddm_refit_results, mddm_mean_refit, mdd_refit_failure, &
+        mddm_select_lag, mddm_lag_selection
     public :: distance_statistics, distance_covariance, distance_correlation
     public :: distance_variance, distance_covariance_test
     public :: distance_dependence_results, distance_independence_test_results

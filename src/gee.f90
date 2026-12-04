@@ -1,10 +1,12 @@
 ! SPDX-License-Identifier: MIT
 ! Selected statsmodels.genmod.generalized_estimating_equations.GEE algorithms.
-! Marginal Gaussian, Bernoulli-logit, and Poisson-log regression with
+! Marginal Gaussian, Bernoulli-logit, Poisson-log, Gamma-log and inverse-Gaussian-log regression with
 ! independence/exchangeable working correlation and cluster sandwich SEs.
 module statsmodels_gee
     use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use statsmodels_glm_prediction, only: glm_prediction_mean
+    use scifort_normal, only: normal_isf
     implicit none
     private
     integer, parameter :: dp=real64
@@ -21,6 +23,9 @@ module statsmodels_gee
     public :: nested_sort, nested_matrices, unstructured_matrices, stationary_matrices
     public :: gee_linear_solve, unstructured_cholesky
     public :: gee_prepare_precision_weights, gee_weighted_pearson_scale
+    public :: gee_log_variance, gee_family_parameters_valid
+    public :: gee_working, gee_positive_start, gee_extended_log_family, gee_positive_family
+    public :: gee_new_link, gee_link_derivative
 
     type :: gee_qic_results
         real(dp) :: ql=0.0_dp              !! saturated-normalized quasi-likelihood
@@ -53,15 +58,21 @@ module statsmodels_gee
         logical :: weighted=.false.
         character(len=16) :: weight_mode='none'
         real(dp) :: weight_sum=0.0_dp
-        real(dp) :: dep_params=0.0_dp            !! working exchangeable correlation
-        real(dp) :: scale=1.0_dp                 !! Pearson dispersion estimate
+        real(dp) :: dep_params=0.0_dp            !! working association parameter
+        ! Original-row time values are retained only for distance-based AR(1) covariance.
+        real(dp), allocatable :: ar1_time(:)
+        logical :: ar1_nogrid=.false.
+        real(dp) :: alpha=1.0_dp                 !! Fixed NB2 variance parameter
+        real(dp) :: var_power=1.5_dp             !! Tweedie variance exponent
+        real(dp) :: scale=1.0_dp                 !! Dispersion estimate
         real(dp) :: score_inf_norm=0.0_dp       !! maximum absolute final score
         integer :: nobs=0                       !! response observations
         integer :: n_groups=0                   !! independent clusters
         integer :: iterations=0                 !! Fisher-scoring iterations
         integer :: status=1                     !! 0 success; 1 bad input; 2 no convergence
         logical :: converged=.false.            !! true at convergence
-        character(len=16) :: family='gaussian'  !! gaussian, binomial, poisson
+        character(len=24) :: family='gaussian'  !! gaussian, binomial, poisson, gamma, inverse_gaussian
+        character(len=16) :: link=''             !! Empty denotes the historical family default
         character(len=16) :: cov_struct='independence' !! independence or exchangeable
         character(len=160) :: message='Not estimated'
     contains
@@ -186,19 +197,22 @@ contains
                 res%message='Robust covariance unavailable'
                 return
             end if
-            res=gee_qic(y,x,self%fittedvalues,self%cov_robust,self%family,phi,trace_method,n_step)
+            res=gee_qic(y,x,self%fittedvalues,self%cov_robust,self%family,phi,trace_method,n_step, &
+                alpha=self%alpha,var_power=self%var_power,link=self%link)
         case ('naive')
             if (.not. allocated(self%cov_naive)) then
                 res%message='Naive covariance unavailable'
                 return
             end if
-            res=gee_qic(y,x,self%fittedvalues,self%cov_naive,self%family,phi,trace_method,n_step)
+            res=gee_qic(y,x,self%fittedvalues,self%cov_naive,self%family,phi,trace_method,n_step, &
+                alpha=self%alpha,var_power=self%var_power,link=self%link)
         case ('bias_reduced')
             if (.not. allocated(self%cov_robust_bc) .or. .not. self%bias_reduced_available) then
                 res%message='Bias-reduced covariance unavailable'
                 return
             end if
-            res=gee_qic(y,x,self%fittedvalues,self%cov_robust_bc,self%family,phi,trace_method,n_step)
+            res=gee_qic(y,x,self%fittedvalues,self%cov_robust_bc,self%family,phi,trace_method,n_step, &
+                alpha=self%alpha,var_power=self%var_power,link=self%link)
         case default
             res%message='Unknown QIC covariance type'
             return
@@ -207,7 +221,7 @@ contains
         res%scale_supplied=present(scale)
     end function gee_qic_from_fit
 
-    function gee_qic(y,x,mu,cov_params,family,scale,trace_method,n_step) result(res)
+    function gee_qic(y,x,mu,cov_params,family,scale,trace_method,n_step,alpha,var_power,link) result(res)
         !! Saturated-model-normalized quasi-likelihood and Pan-type criteria.
         !! Default trace reproduces statsmodels; independence trace is optional.
         !! n_step requests upstream truncated trapezoidal integration rather than exact QL.
@@ -219,11 +233,27 @@ contains
         real(dp), intent(in) :: scale
         character(len=*), intent(in), optional :: trace_method
         integer, intent(in), optional :: n_step
+        real(dp), intent(in), optional :: alpha,var_power
+        character(len=*), intent(in), optional :: link
         type(gee_qic_results) :: res
+        type(gee_results) :: metadata
+        real(dp), allocatable :: deriv(:)
+        logical :: ok
         real(dp), allocatable :: weights(:), delta(:), u(:), v(:), omega(:,:), xs(:,:), scl(:), cv(:,:)
-        real(dp) :: loss,t,dx,fac,val,z,series,term,ql
+        real(dp) :: loss,t,dx,fac,val,z,series,term,ql,a,power,lr,rr,aa,bb
         integer :: n,p,i,j,k,steps
         call gee_qic_init(res)
+        a=1.0_dp
+        power=1.5_dp
+        if (present(alpha)) a=alpha
+        if (present(var_power)) power=var_power
+        res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+        if (.not.gee_family_parameters_valid(family,a,power)) return
+        metadata%family=family
+        if (.not.gee_link_valid(metadata,link)) then
+            res%message=metadata%message
+            return
+        end if
         n=size(y)
         p=size(x,2)
         if (n<1 .or. p<1 .or. size(mu)/=n .or. size(x,1)/=n .or. &
@@ -301,8 +331,70 @@ contains
                     loss=loss+(delta(i)-y(i)*(log(mu(i))-log(y(i))))
                 end if
             end do
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp).or.any(mu<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian QIC require positive responses and means'
+                return
+            end if
+            if (family=='gamma') then
+                weights=1.0_dp
+                do i=1,n
+                    z=(y(i)-mu(i))/mu(i)
+                    if (abs(z)<=0.125_dp) then
+                        ! z-log(1+z) without loss of precision near a perfect fit.
+                        term=z*z
+                        series=0.0_dp
+                        do k=2,32
+                            series=series+term/real(k,dp)
+                            term=-term*z
+                        end do
+                        loss=loss+series
+                    else
+                        loss=loss+z+log(mu(i))-log(y(i))
+                    end if
+                end do
+            else
+                weights=1.0_dp/mu
+                loss=0.5_dp*sum(((y-mu)/mu)**2/y)
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.any(mu<=0.0_dp)) then
+                res%message='NB2 and Tweedie QIC require nonnegative responses and positive means'
+                return
+            end if
+            weights=mu*mu/gee_log_variance(family,mu,a,power)
+            do i=1,n
+                if (family=='negative_binomial') then
+                    ! Use log1p for the second logarithm, including the mass at zero.
+                    if (y(i)>0.0_dp) loss=loss+y(i)*(log(y(i))-log(mu(i)))
+                    rr=(y(i)-mu(i))/(1.0_dp/a+mu(i))
+                    if (rr<=-1.0_dp) then
+                        loss=loss-(y(i)+1.0_dp/a)*(log(1.0_dp+a*y(i))-log(1.0_dp+a*mu(i)))
+                    else
+                        loss=loss-(y(i)+1.0_dp/a)*gee_qic_log1p(rr)
+                    end if
+                else if (y(i)==0.0_dp) then
+                    loss=loss+mu(i)**(2.0_dp-power)/(2.0_dp-power)
+                else
+                    ! Half unit deviance in a local series around mu=y; avoids cancellation.
+                    lr=log(mu(i))-log(y(i))
+                    aa=2.0_dp-power
+                    bb=1.0_dp-power
+                    if (abs(lr)<0.5_dp) then
+                        term=0.5_dp*lr*lr
+                        series=term
+                        do k=3,32
+                            term=term*lr/real(k,dp)
+                            series=series+term*(aa**(k-1)-bb**(k-1))
+                        end do
+                    else
+                        series=gee_qic_expm1(aa*lr)/aa-gee_qic_expm1(bb*lr)/bb
+                    end if
+                    loss=loss+y(i)**aa*series
+                end if
+            end do
         case default
-            res%message='Unsupported QIC family'
+            res%message='Unsupported QIC family'  
             return
         end select
         ql=-loss/scale
@@ -326,6 +418,12 @@ contains
                     ! For very small positive means, computing u by subtraction at
                     ! the final node can round to zero; the endpoint above avoids this.
                     v=u
+                case ('gamma')
+                    v=u*u
+                case ('inverse_gaussian')
+                    v=u*u*u
+                case ('negative_binomial','tweedie')
+                    v=gee_log_variance(family,u,a,power)
                 end select
                 if (any(v<=0.0_dp)) then
                     res%message='QIC quadrature variance underflow; use exact quasi-likelihood'
@@ -349,7 +447,23 @@ contains
         end do
         ! Statsmodels forms D'D / scale, D = diag(dmu/deta) X.
         ! The independence-information alternative forms D'V^-1 D / scale.
-        if (res%trace_method=='statsmodels') weights=weights*weights
+        if (res%trace_method=='statsmodels') then
+            if (gee_extended_log_family(family)) then
+                weights=mu*mu
+            else
+                weights=weights*weights
+            end if
+        end if
+        if (gee_new_link(family,metadata%link)) then
+            allocate(deriv(n))
+            call gee_link_derivative(family,metadata%link,mu,deriv,ok)
+            if (.not.ok) then
+                res%message='Invalid fitted means for QIC link'
+                return
+            end if
+            weights=deriv**2
+            if (res%trace_method=='independence'.and.family=='binomial') weights=weights/(mu*(1.0_dp-mu))
+        end if
         omega=matmul(transpose(xs),xs*spread(weights,2,p))/scale
         res%trace_penalty=sum(omega*transpose(cv))
         res%ql=ql
@@ -397,13 +511,13 @@ contains
     end function gee_qic_log1p
 
     function gee_fit(y, x, groups, family, cov_struct, offset, max_iter, tol,cov_type,weights, &
-        weight_mode,fixed_rho) result(res)
-        !! GEE with canonical links and Liang-Zeger cluster-sandwich covariance.
+        weight_mode,fixed_rho,alpha,var_power,link,start_params) result(res)
+        !! GEE with identity, logit or log links and Liang-Zeger cluster-sandwich covariance.
         !! The design matrix x includes an intercept column if desired.
         real(dp), intent(in) :: y(:)            !! response, length n
         real(dp), intent(in) :: x(:,:)          !! predictor matrix (n,p)
         integer, intent(in) :: groups(:)        !! arbitrary integer cluster labels, length n
-        character(len=*), intent(in), optional :: family !! gaussian/binomial/poisson
+        character(len=*), intent(in), optional :: family !! gaussian/binomial/poisson/gamma/inverse_gaussian
         character(len=*), intent(in), optional :: cov_struct !! independence/exchangeable
         real(dp), intent(in), optional :: offset(:) !! fixed linear-predictor offsets, length n
         integer, intent(in), optional :: max_iter !! maximum Fisher-scoring updates, default 100
@@ -412,6 +526,8 @@ contains
         real(dp), intent(in), optional :: weights(:)
         character(len=*), intent(in), optional :: weight_mode
         real(dp), intent(in), optional :: fixed_rho
+        real(dp), intent(in), optional :: alpha,var_power,start_params(:)
+        character(len=*), intent(in), optional :: link
         type(gee_results) :: res
         real(dp), allocatable :: off(:), beta(:), mu(:), variance(:), deriv(:), pearson(:)
         real(dp), allocatable :: bread(:,:), score(:), delta(:), invbread(:,:), meat(:,:)
@@ -420,7 +536,8 @@ contains
         integer :: n, p, i, j, it, g, ng, maxit, maxgroup
         logical :: ok, converged, exchangeable
         if (present(weights)) then
-            res=gee_weighted_fit(y,x,groups,weights,family,cov_struct,offset,max_iter,tol,cov_type,weight_mode,fixed_rho)
+            res=gee_weighted_fit(y,x,groups,weights,family,cov_struct,offset,max_iter,tol,cov_type,weight_mode, &
+                fixed_rho,alpha,var_power,link,start_params)
             return
         end if
         if (present(weight_mode).or.present(fixed_rho)) then
@@ -440,6 +557,13 @@ contains
             return
         end if
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
+        if (.not.gee_link_valid(res,link)) return
         if (present(cov_struct)) res%cov_struct=cov_struct
         select case (trim(res%family))
         case ('gaussian')
@@ -451,6 +575,16 @@ contains
         case ('poisson')
             if (any(y<0.0_dp) .or. any(y/=anint(y))) then
                 res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian GEE require positive responses'
+                return
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp)) then
+                res%message='NB2 and Tweedie GEE require nonnegative responses'
                 return
             end if
         case default
@@ -514,10 +648,27 @@ contains
         allocate(beta(p),mu(n),variance(n),deriv(n),pearson(n), &
                  bread(p,p),score(p),delta(p),invbread(p,p),meat(p,p))
         beta=0.0_dp
+        if (present(start_params)) then
+            res%message='Invalid GEE starting coefficients'
+            if (size(start_params)/=p.or..not.all(ieee_is_finite(start_params))) return
+            beta=start_params
+        else if (gee_new_link(res%family,res%link)) then
+            call gee_new_link_start(y,x,off,res%family,res%link,beta,ok)
+            if (.not.ok) then
+                res%message='Unable to initialize GEE link; supply feasible start_params'
+                return
+            end if
+        else if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(y,x,off,beta,ok)
+            if (.not.ok) then
+                res%message='Unable to initialize positive-response GEE'
+                return
+            end if
+        end if
         rho=0.0_dp
         converged=.false.
         do it=1,maxit
-            call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok)
+            call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok,res%alpha,res%var_power,res%link)
             if (.not. ok) then
                 res%message='GEE linear predictor overflow or invalid variance'
                 return
@@ -529,10 +680,21 @@ contains
                 return
             end if
             step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+            if (gee_extended_log_family(res%family)) then
+                step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(x,delta)))))
+            end if
+            if (gee_new_link(res%family,res%link)) then
+                call gee_damped_update(y,x,off,beta,delta,res%family,res%link,step,ok)
+                if (.not.ok) then
+                    res%status=2
+                    res%message='No feasible GEE scoring step'
+                    return
+                end if
+            end if
             beta=beta+step*delta
             rho_new=rho
             if (exchangeable) then
-                call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok)
+                call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok,res%alpha,res%var_power,res%link)
                 if (.not. ok) then
                     res%message='GEE mean update overflow'
                     return
@@ -556,7 +718,7 @@ contains
                 end if
             end if
             res%iterations=it
-            if (maxval(abs(step*delta))<tolerance .and. &
+            if (maxval(abs(delta))*merge(1.0_dp,step,gee_new_link(res%family,res%link))<tolerance .and. &
                 abs(rho_new-rho)<max(tolerance,1.0e-9_dp)) then
                 rho=rho_new
                 converged=.true.
@@ -564,7 +726,7 @@ contains
             end if
             rho=rho_new
         end do
-        call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok)
+        call gee_working(y,x,off,beta,res%family,mu,variance,deriv,pearson,ok,res%alpha,res%var_power,res%link)
         if (.not. ok) then
             res%message='GEE final variance invalid'
             return
@@ -578,7 +740,7 @@ contains
         res%params=beta
         res%fittedvalues=mu
         res%dep_params=rho
-        if (res%family=='gaussian') then
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) then
             res%scale=sum(pearson*pearson)/real(n-p,dp)
         else
             res%scale=1.0_dp
@@ -615,7 +777,7 @@ contains
     end function gee_fit
 
     function gee_weighted_fit(y,x,groups,weights,family,cov_struct,offset,max_iter,tol,cov_type, &
-        weight_mode,fixed_rho) result(res)
+        weight_mode,fixed_rho,alpha,var_power,link,start_params) result(res)
         !! Precision weights (default) or right-weighted estimating equations.
         !! Work in normalized weights and scaled design coordinates.
         real(dp), intent(in) :: y(:)
@@ -630,6 +792,8 @@ contains
         character(len=*), intent(in), optional :: cov_type
         character(len=*), intent(in), optional :: weight_mode
         real(dp), intent(in), optional :: fixed_rho
+        real(dp), intent(in), optional :: alpha,var_power,start_params(:)
+        character(len=*), intent(in), optional :: link
         type(gee_results) :: res
         real(dp), allocatable :: xs(:,:),ys(:),off(:),w(:),rootw(:),scl(:),beta(:),delta(:),mu(:),v(:),dmu(:),z(:)
         real(dp), allocatable :: bread(:,:),ib(:,:),score(:),meat(:,:),total(:,:)
@@ -659,6 +823,13 @@ contains
         if (any(weights<=0.0_dp).or.maxval(weights)>1.0e60_dp.or.minval(weights)<1.0e-60_dp) return
         if (maxval(abs(y))>1.0e60_dp.or.maxval(abs(x))>1.0e60_dp) return
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
+        if (.not.gee_link_valid(res,link)) return
         if (present(cov_struct)) res%cov_struct=cov_struct
         res%message='Unsupported family or invalid response'
         select case(res%family)
@@ -667,6 +838,10 @@ contains
             if (any(y/=0.0_dp.and.y/=1.0_dp)) return
         case('poisson')
             if (any(y<0.0_dp).or.any(y/=anint(y))) return
+        case('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) return
+        case('negative_binomial','tweedie')
+            if (any(y<0.0_dp)) return
         case default
             return
         end select
@@ -750,6 +925,23 @@ contains
         w=weights(ord)/wmean
         rootw=sqrt(w)
         beta=0.0_dp
+        if (present(start_params)) then
+            res%message='Invalid weighted GEE starting coefficients'
+            if (size(start_params)/=p.or..not.all(ieee_is_finite(start_params))) return
+            beta=start_params*scl
+        else if (gee_new_link(res%family,res%link)) then
+            call gee_new_link_start(ys,xs,off,res%family,res%link,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize weighted GEE link; supply feasible start_params'
+                return
+            end if
+        else if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(ys,xs,off,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize weighted positive-response GEE'
+                return
+            end if
+        end if
         res%iterations=0
         ! Start from independent weighted GLM. Then fit requested correlation.
         do phase=1,2
@@ -765,7 +957,7 @@ contains
             end if
             done=.false.
             do it=1,maxit
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power,res%link)
                 if (.not.ok) then
                     res%message='Invalid weighted GEE mean or variance'
                     return
@@ -777,9 +969,20 @@ contains
                     return
                 end if
                 step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
-                if (res%family=='gaussian') step=1.0_dp
+                if (res%family=='gaussian'.and.res%link=='identity') step=1.0_dp
+                if (gee_extended_log_family(res%family)) then
+                    step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(xs,delta)))))
+                end if
+                if (gee_new_link(res%family,res%link)) then
+                    call gee_damped_update(ys,xs,off,beta,delta,res%family,res%link,step,ok)
+                    if (.not.ok) then
+                        res%status=2
+                        res%message='No feasible weighted GEE scoring step'
+                        return
+                    end if
+                end if
                 beta=beta+step*delta
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power,res%link)
                 if (.not.ok) then
                     res%message='Invalid weighted GEE mean update'
                     return
@@ -787,7 +990,8 @@ contains
                 rnew=rho
                 if (phase==2.and.estimate) &
                     call gee_weighted_moments(z,w,rootw,first,ng,p,lower,upper,rnew,pscale)
-                done=maxval(abs(step*delta))<=tolerance*(1.0_dp+maxval(abs(beta))).and.abs(rnew-rho)<=tolerance
+                done=maxval(abs(delta))*merge(1.0_dp,step,gee_new_link(res%family,res%link)) <= &
+                    tolerance*(1.0_dp+maxval(abs(beta))).and.abs(rnew-rho)<=tolerance
                 rho=rnew
                 res%iterations=res%iterations+1
                 if (done) exit
@@ -815,7 +1019,7 @@ contains
         res%fittedvalues(ord)=mu
         res%dep_params=rho
         res%scale=1.0_dp
-        if (res%family=='gaussian') res%scale=sum(w*z*z)/sum(w)*real(n,dp)/real(n-p,dp)
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) res%scale=gee_weighted_pearson_scale(z,w,p)
         res%cov_naive=res%scale*ib/wmean
         res%cov_robust=matmul(matmul(ib,meat),transpose(ib))
         res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
@@ -999,7 +1203,7 @@ contains
     end function gee_weighted_pearson_scale
 
     function gee_nested_fit(y,x,groups,dep_data,family,offset,max_iter,tol,min_residual,cov_type, &
-        weights) result(res)
+        weights,alpha,var_power) result(res)
         !! Moment-based nested working correlation, with top-level cluster sandwich.
         real(dp), intent(in) :: y(:)
         real(dp), intent(in) :: x(:,:)
@@ -1012,6 +1216,7 @@ contains
         real(dp), intent(in), optional :: min_residual !! minimum independent variance fraction
         character(len=*), intent(in), optional :: cov_type !! robust, naive or bias_reduced
         real(dp), intent(in), optional :: weights(:) !! positive precision weights
+        real(dp), intent(in), optional :: alpha,var_power !! fixed NB2 alpha and Tweedie variance power
         type(gee_nested_results) :: res
         integer :: n,p,k,i,j,l,it,maxit,phase
         integer, allocatable :: labels(:,:),ord(:),tmp(:),first(:,:),ng(:)
@@ -1029,6 +1234,12 @@ contains
         if (.not. gee_cov_type_valid(res,cov_type)) return
         res%cov_struct='nested'
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
         if (n<3 .or. p<1 .or. p>=n .or. size(x,1)/=n .or. size(groups)/=n .or. size(dep_data,1)/=n) then
             res%message='Require y(n), x(n,p), groups(n), dep_data(n,k), n>p>=1'
             return
@@ -1052,6 +1263,16 @@ contains
         case ('poisson')
             if (any(y<0.0_dp) .or. any(abs(y-anint(y))>0.0_dp)) then
                 res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian GEE require positive responses'
+                return
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.maxval(y)<=0.0_dp) then
+                res%message='NB2 and Tweedie GEE require nonnegative, not all-zero responses'
                 return
             end if
         case default
@@ -1138,12 +1359,19 @@ contains
         roundoff=0.0_dp
         if (res%family=='gaussian') roundoff=max(maxval(abs(ys)),maxval(abs(off)))
         beta=0.0_dp
+        if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(ys,xs,off,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize positive-response nested GEE'
+                return
+            end if
+        end if
         rho=0.0_dp
         ! First fit the independent GLM, then alternate mean and covariance updates.
         do phase=1,2
             done=.false.
             do it=1,maxit
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) then
                     res%message='Invalid nested GEE mean or variance'
                     return
@@ -1155,11 +1383,13 @@ contains
                     return
                 end if
                 step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+                if (gee_extended_log_family(res%family)) &
+                    step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(xs,delta)))))
                 if (res%family=='gaussian') step=1.0_dp
                 beta=beta+step*delta
                 rnew=rho
                 if (phase==2) then
-                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                     if (.not. ok) then
                         res%message='Invalid nested GEE mean update'
                         return
@@ -1178,13 +1408,13 @@ contains
                     res%message='Independent starting fit reached iteration limit'
                     return
                 end if
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) return
                 call nested_moments(z,rootw,p,first,ng,pairs,floor,roundoff,raw,vc,pscale,rho,projected,clipped)
             end if
         end do
         res%iterations=min(it,maxit)
-        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
         if (.not. ok) return
         call nested_moments(z,rootw,p,first,ng,pairs,floor,roundoff,raw,vc,pscale,rho,projected,clipped)
         call nested_matrices(xs,v,dmu*rootw,z*rootw,first,ng,rho,bread,score,meat)
@@ -1205,7 +1435,7 @@ contains
         res%clipped=clipped
         res%dep_params=rho(1)
         res%scale=1.0_dp
-        if (res%family=='gaussian') res%scale=pscale
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) res%scale=pscale
         res%cov_naive=res%scale*ib/wmean
         res%cov_robust=matmul(matmul(ib,meat),ib)
         res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
@@ -1252,7 +1482,7 @@ contains
     end function gee_nested_fit
 
     function gee_unstructured_fit(y,x,groups,time,family,offset,max_iter,tol,min_eigen,ddof,relaxation,cov_type, &
-        weights) result(res)
+        weights,alpha,var_power) result(res)
         !! Unstructured working correlation with incomplete observation schedules.
         !! Each (group,time) must be unique. Time labels need not be contiguous.
         real(dp), intent(in) :: y(:)
@@ -1268,6 +1498,7 @@ contains
         real(dp), intent(in), optional :: relaxation
         character(len=*), intent(in), optional :: cov_type !! robust, naive or bias_reduced
         real(dp), intent(in), optional :: weights(:) !! positive precision weights
+        real(dp), intent(in), optional :: alpha,var_power !! fixed NB2 alpha and Tweedie variance power
         type(gee_unstructured_results) :: res
         integer :: n,p,q,ng,i,j,g,it,phase,maxit,dof,ii,jj,nzero
         integer, allocatable :: labels(:,:),ord(:),tmp(:),first(:),ti(:),mapped(:),occasion(:),counts(:,:)
@@ -1283,6 +1514,12 @@ contains
         if (.not. gee_cov_type_valid(res,cov_type)) return
         res%cov_struct='unstructured'
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
         if (n<3 .or. p<1 .or. p>=n .or. size(x,1)/=n .or. size(groups)/=n .or. size(time)/=n) then
             res%message='Require y(n), x(n,p), groups(n), time(n), n>p>=1'
             return
@@ -1305,6 +1542,16 @@ contains
         case ('poisson')
             if (any(y<0.0_dp) .or. any(abs(y-anint(y))>0.0_dp)) then
                 res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian GEE require positive responses'
+                return
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.maxval(y)<=0.0_dp) then
+                res%message='NB2 and Tweedie GEE require nonnegative, not all-zero responses'
                 return
             end if
         case default
@@ -1421,6 +1668,13 @@ contains
         roundoff=0.0_dp
         if (res%family=='gaussian') roundoff=max(maxval(abs(ys)),maxval(abs(off)))
         beta=0.0_dp
+        if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(ys,xs,off,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize positive-response unstructured GEE'
+                return
+            end if
+        end if
         r=0.0_dp
         do i=1,q
             r(i,i)=1.0_dp
@@ -1428,7 +1682,7 @@ contains
         do phase=1,2
             done=.false.
             do it=1,maxit
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) then
                     res%message='Invalid unstructured GEE mean or variance'
                     return
@@ -1444,11 +1698,13 @@ contains
                     return
                 end if
                 step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+                if (gee_extended_log_family(res%family)) &
+                    step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(xs,delta)))))
                 if (res%family=='gaussian') step=1.0_dp
                 beta=beta+step*delta
                 rnew=r
                 if (phase==2) then
-                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                     if (.not. ok) then
                         res%message='Invalid unstructured GEE mean update'
                         return
@@ -1468,13 +1724,13 @@ contains
                     res%message='Independent starting fit reached iteration limit'
                     return
                 end if
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) return
                 call unstructured_moments(z,rootw,first(:ng+1),ti,counts,dof,floor,roundoff,raw,r,shrink,nzero)
             end if
         end do
         res%iterations=min(it,maxit)
-        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
         if (.not. ok) return
         call unstructured_moments(z,rootw,first(:ng+1),ti,counts,dof,floor,roundoff,raw,r,shrink,nzero)
         call unstructured_matrices(xs,v,dmu*rootw,z*rootw,first(:ng+1),ti,r,bread,score,ok,meat)
@@ -1501,7 +1757,7 @@ contains
         nan=ieee_value(0.0_dp,ieee_quiet_nan)
         res%dep_params=nan
         res%scale=1.0_dp
-        if (res%family=='gaussian') res%scale=pscale
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) res%scale=pscale
         res%cov_naive=res%scale*ib/wmean
         res%cov_robust=matmul(matmul(ib,meat),ib)
         res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
@@ -1549,7 +1805,7 @@ contains
     end function gee_unstructured_fit
 
     function gee_stationary_fit(y,x,groups,time,family,offset,max_iter,tol,min_eigen,max_lag,grid,relaxation,cov_type, &
-        weights) result(res)
+        weights,alpha,var_power) result(res)
         !! Lag-indexed working correlation with banded cluster Cholesky.
         !! Grid mode uses within-cluster input order; otherwise use integer time distances.
         real(dp), intent(in) :: y(:)
@@ -1566,6 +1822,7 @@ contains
         real(dp), intent(in), optional :: relaxation
         character(len=*), intent(in), optional :: cov_type !! robust, naive or bias_reduced
         real(dp), intent(in), optional :: weights(:) !! positive precision weights
+        real(dp), intent(in), optional :: alpha,var_power !! fixed NB2 alpha and Tweedie variance power
         type(gee_stationary_results) :: res
         integer :: n,p,q,ng,i,j,g,it,phase,maxit
         integer, allocatable :: labels(:,:),ord(:),tmp(:),first(:),ti(:)
@@ -1583,6 +1840,12 @@ contains
         if (.not. gee_cov_type_valid(res,cov_type)) return
         res%cov_struct='stationary'
         if (present(family)) res%family=family
+        if (present(alpha)) res%alpha=alpha
+        if (present(var_power)) res%var_power=var_power
+        if (.not.gee_family_parameters_valid(res%family,res%alpha,res%var_power)) then
+            res%message='Invalid fixed NB2 alpha or Tweedie variance power'
+            return
+        end if
         if (n<3 .or. p<1 .or. p>=n .or. size(x,1)/=n .or. size(groups)/=n) then
             res%message='Require y(n), x(n,p), groups(n), n>p>=1'
             return
@@ -1605,6 +1868,16 @@ contains
         case ('poisson')
             if (any(y<0.0_dp) .or. any(abs(y-anint(y))>0.0_dp)) then
                 res%message='Poisson GEE requires nonnegative integer responses'
+                return
+            end if
+        case ('gamma','inverse_gaussian')
+            if (any(y<=0.0_dp)) then
+                res%message='Gamma and inverse Gaussian GEE require positive responses'
+                return
+            end if
+        case ('negative_binomial','tweedie')
+            if (any(y<0.0_dp).or.maxval(y)<=0.0_dp) then
+                res%message='NB2 and Tweedie GEE require nonnegative, not all-zero responses'
                 return
             end if
         case default
@@ -1704,12 +1977,19 @@ contains
         roundoff=0.0_dp
         if (res%family=='gaussian') roundoff=max(maxval(abs(ys)),maxval(abs(off)))
         beta=0.0_dp
+        if (gee_extended_log_family(res%family)) then
+            call gee_positive_start(ys,xs,off,beta,ok,w)
+            if (.not.ok) then
+                res%message='Unable to initialize positive-response stationary GEE'
+                return
+            end if
+        end if
         r=0.0_dp
         r(0)=1.0_dp
         do phase=1,2
             done=.false.
             do it=1,maxit
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) then
                     res%message='Invalid stationary GEE mean or variance'
                     return
@@ -1725,11 +2005,13 @@ contains
                     return
                 end if
                 step=min(1.0_dp,4.0_dp/max(4.0_dp,maxval(abs(delta))))
+                if (gee_extended_log_family(res%family)) &
+                    step=min(step,2.0_dp/max(2.0_dp,maxval(abs(matmul(xs,delta)))))
                 if (res%family=='gaussian') step=1.0_dp
                 beta=beta+step*delta
                 rnew=r
                 if (phase==2) then
-                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                    call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                     if (.not. ok) then
                         res%message='Invalid stationary GEE mean update'
                         return
@@ -1749,14 +2031,14 @@ contains
                     res%message='Independent starting fit reached iteration limit'
                     return
                 end if
-                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+                call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
                 if (.not. ok) return
                 call stationary_moments(z,rootw,first(:ng+1),ti,res%grid,floor,roundoff, &
                     raw,r,shrink,counts,group_counts,zero_variance)
             end if
         end do
         res%iterations=min(it,maxit)
-        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok)
+        call gee_working(ys,xs,off,beta,res%family,mu,v,dmu,z,ok,res%alpha,res%var_power)
         if (.not. ok) return
         call stationary_moments(z,rootw,first(:ng+1),ti,res%grid,floor,roundoff, &
                     raw,r,shrink,counts,group_counts,zero_variance)
@@ -1789,7 +2071,7 @@ contains
         nan=ieee_value(0.0_dp,ieee_quiet_nan)
         res%dep_params=nan
         res%scale=1.0_dp
-        if (res%family=='gaussian') res%scale=pscale
+        if (res%family=='gaussian'.or.gee_positive_family(res%family)) res%scale=pscale
         res%cov_naive=res%scale*ib/wmean
         res%cov_robust=matmul(matmul(ib,meat),ib)
         res%cov_robust=0.5_dp*(res%cov_robust+transpose(res%cov_robust))
@@ -2683,7 +2965,242 @@ contains
         ok=.true.
     end subroutine gee_scad_association
 
-    subroutine gee_working(y,x,offset,beta,family,mu,v,dmu,z,ok)
+    pure logical function gee_positive_family(family) result(ok)
+        character(len=*), intent(in) :: family
+        ok=family=='gamma'.or.family=='inverse_gaussian'.or.family=='tweedie'
+    end function gee_positive_family
+
+    pure logical function gee_extended_log_family(family) result(ok)
+        character(len=*), intent(in) :: family
+        ok=gee_positive_family(family).or.family=='negative_binomial'
+    end function gee_extended_log_family
+
+    pure logical function gee_family_parameters_valid(family,alpha,var_power) result(ok)
+        character(len=*), intent(in) :: family
+        real(dp), intent(in) :: alpha,var_power
+        ok=.true.
+        if (family=='negative_binomial') ok=ieee_is_finite(alpha).and.alpha>=1.0e-8_dp.and.alpha<=1.0e8_dp
+        if (family=='tweedie') ok=ieee_is_finite(var_power).and.var_power>1.0_dp.and.var_power<2.0_dp
+    end function gee_family_parameters_valid
+
+    pure elemental function gee_log_variance(family,mu,alpha,var_power) result(v)
+        character(len=*), intent(in) :: family
+        real(dp), intent(in) :: mu,alpha,var_power
+        real(dp) :: v
+        select case(family)
+        case('negative_binomial')
+            v=mu*(1.0_dp+alpha*mu)
+        case('tweedie')
+            v=mu**var_power
+        case('gamma')
+            v=mu*mu
+        case('inverse_gaussian')
+            v=mu*mu*mu
+        case default
+            v=ieee_value(0.0_dp,ieee_quiet_nan)
+        end select
+    end function gee_log_variance
+
+    pure elemental function gee_qic_expm1(x) result(v)
+        real(dp), intent(in) :: x
+        real(dp) :: v,term
+        integer :: i
+        if (abs(x)>0.5_dp) then
+            v=exp(x)-1.0_dp
+        else
+            v=x
+            term=x
+            do i=2,32
+                term=term*x/real(i,dp)
+                v=v+term
+            end do
+        end if
+    end function gee_qic_expm1
+
+    subroutine gee_positive_start(y,x,off,beta,ok,w)
+        ! Approximate starting predictor by projecting log(y)-offset on the design.
+        ! This avoids the very large initial scores of a zero-coefficient fit.
+        real(dp), intent(in) :: y(:),x(:,:),off(:)
+        real(dp), intent(out) :: beta(:)
+        logical, intent(out) :: ok
+        real(dp), intent(in), optional :: w(:)
+        real(dp) :: xs(size(x,1),size(x,2)), target(size(y)), scl(size(x,2))
+        integer :: j
+        if (any(y==0.0_dp)) then
+            if (maxval(y)<=0.0_dp) then
+                ok=.false.
+                return
+            end if
+            target=log(max(y,0.1_dp*sum(y)/real(size(y),dp)))-off
+        else
+            target=log(y)-off
+        end if
+        do j=1,size(x,2)
+            scl(j)=maxval(abs(x(:,j)))
+            if (scl(j)<=tiny(1.0_dp)) then
+                ok=.false.
+                return
+            end if
+            xs(:,j)=x(:,j)/scl(j)
+        end do
+        if (present(w)) then
+            xs=xs*spread(sqrt(w),2,size(x,2))
+            target=target*sqrt(w)
+        end if
+        call gee_linear_solve(matmul(transpose(xs),xs),matmul(transpose(xs),target),beta,ok)
+        if (.not.ok) return
+        beta=beta/scl
+        ok=all(ieee_is_finite(beta))
+    end subroutine gee_positive_start
+
+    logical function gee_link_valid(res,link) result(ok)
+        class(gee_results), intent(inout) :: res
+        character(len=*), intent(in), optional :: link
+        character(len=32) :: lk
+        select case(res%family)
+        case('gaussian'); lk='identity'
+        case('binomial'); lk='logit'
+        case default; lk='log'
+        end select
+        if (present(link)) then
+            if (len_trim(link)>0) then
+                if (len_trim(link)>len(lk)) then
+                    res%message='Unsupported GEE link'
+                    ok=.false.; return
+                end if
+                lk=trim(link)
+            end if
+        end if
+        if (lk=='ident') lk='identity'
+        if (lk=='inv'.or.lk=='inverse_power') lk='inverse'
+        if (lk=='complementary_log_log') lk='cloglog'
+        select case(res%family)
+        case('gaussian'); ok=lk=='identity'.or.lk=='log'.or.lk=='inverse'
+        case('binomial'); ok=lk=='logit'.or.lk=='probit'.or.lk=='cloglog'
+        case('poisson','gamma','inverse_gaussian','negative_binomial','tweedie'); ok=lk=='log'
+        case default; ok=.false.
+        end select
+        if (ok) then
+            res%link=lk
+        else
+            res%message='Unsupported GEE family/link combination'
+        end if
+    end function gee_link_valid
+
+    pure logical function gee_new_link(family,link) result(ok)
+        character(len=*), intent(in) :: family,link
+        ok=(family=='gaussian'.and.(link=='log'.or.link=='inverse')).or. &
+            (family=='binomial'.and.(link=='probit'.or.link=='cloglog'))
+    end function gee_new_link
+
+    subroutine gee_link_derivative(family,link,mu,dmu,ok)
+        ! Reconstruct the noncanonical derivative from fitted means for QIC and score tests.
+        character(len=*), intent(in) :: family,link
+        real(dp), intent(in) :: mu(:)
+        real(dp), intent(out) :: dmu(:)
+        logical, intent(out) :: ok
+        real(dp), parameter :: pi=acos(-1.0_dp)
+        integer :: i
+        ok=.false.
+        if (.not.all(ieee_is_finite(mu))) return
+        if (family=='gaussian') then
+            select case(link)
+            case('log')
+                if (any(mu<=0.0_dp)) return
+                dmu=mu
+            case('inverse')
+                if (any(mu==0.0_dp).or.maxval(abs(mu))>1.0e60_dp) return
+                dmu=-mu**2
+            case default; return
+            end select
+        else if (family=='binomial') then
+            if (any(mu<=0.0_dp).or.any(mu>=1.0_dp)) return
+            select case(link)
+            case('probit')
+                do i=1,size(mu)
+                    dmu(i)=exp(-0.5_dp*normal_isf(mu(i))**2)/sqrt(2.0_dp*pi)
+                end do
+            case('cloglog')
+                do i=1,size(mu)
+                    dmu(i)=-(1.0_dp-mu(i))*gee_qic_log1p(-mu(i))
+                end do
+            case default; return
+            end select
+        else
+            return
+        end if
+        ok=all(ieee_is_finite(dmu)).and.all(dmu/=0.0_dp)
+    end subroutine gee_link_derivative
+
+    subroutine gee_new_link_start(y,x,off,family,link,beta,ok,w)
+        real(dp), intent(in) :: y(:),x(:,:),off(:)
+        character(len=*), intent(in) :: family,link
+        real(dp), intent(out) :: beta(:)
+        logical, intent(out) :: ok
+        real(dp), intent(in), optional :: w(:)
+        real(dp) :: xs(size(x,1),size(x,2)),target(size(y)),scl(size(x,2)),yn(size(y))
+        real(dp) :: mu(size(y)),v(size(y)),d(size(y)),z(size(y)),s,avg,sgn
+        integer :: j
+        beta=0.0_dp
+        if (family=='gaussian') then
+            s=maxval(abs(y))
+            if (s==0.0_dp) s=1.0_dp
+            ok=.false.
+            if (abs(log(s))>120.0_dp) return
+            yn=y/s
+            avg=sum(yn)/real(size(y),dp)
+            if (present(w)) avg=sum(w*yn)/sum(w)
+            if (link=='log') then
+                target=log(max(0.5_dp*(yn+max(avg,0.05_dp)),0.01_dp))+log(s)-off
+            else
+                sgn=sign(1.0_dp,avg)
+                target=sgn/(s*max(0.5_dp*(sgn*yn+max(abs(avg),0.05_dp)),0.05_dp))-off
+            end if
+            do j=1,size(x,2)
+                scl(j)=maxval(abs(x(:,j)))
+                if (scl(j)<=tiny(1.0_dp)) return
+                xs(:,j)=x(:,j)/scl(j)
+            end do
+            if (present(w)) then
+                xs=xs*spread(sqrt(w),2,size(x,2))
+                target=target*sqrt(w)
+            end if
+            call gee_linear_solve(matmul(transpose(xs),xs),matmul(transpose(xs),target),beta,ok)
+            if (.not.ok) return
+            beta=beta/scl
+            if (link=='inverse') then
+                ok=all(sgn*(matmul(x,beta)+off)>0.0_dp)
+                if (.not.ok) return
+            end if
+        end if
+        call gee_working(y,x,off,beta,family,mu,v,d,z,ok,link=link)
+    end subroutine gee_new_link_start
+
+    subroutine gee_damped_update(y,x,off,beta,delta,family,link,step,ok)
+        real(dp), intent(in) :: y(:),x(:,:),off(:),beta(:),delta(:)
+        character(len=*), intent(in) :: family,link
+        real(dp), intent(inout) :: step
+        logical, intent(out) :: ok
+        real(dp) :: mu(size(y)),v(size(y)),d(size(y)),z(size(y)),eta(size(y)),de(size(y))
+        integer :: k
+        eta=matmul(x,beta)+off
+        de=matmul(x,delta)
+        if (link=='log') step=min(step,2.0_dp/max(2.0_dp,maxval(abs(de))))
+        do k=1,60
+            if (link=='inverse') then
+                if (any((eta+step*de>0.0_dp).neqv.(eta>0.0_dp))) then
+                    step=0.5_dp*step
+                    cycle
+                end if
+            end if
+            call gee_working(y,x,off,beta+step*delta,family,mu,v,d,z,ok,link=link)
+            if (ok) return
+            step=0.5_dp*step
+        end do
+        ok=.false.
+    end subroutine gee_damped_update
+
+    subroutine gee_working(y,x,offset,beta,family,mu,v,dmu,z,ok,alpha,var_power,link)
         real(dp), intent(in) :: y(:)         !! observed response (n)
         real(dp), intent(in) :: x(:,:)       !! design (n,p)
         real(dp), intent(in) :: offset(:)    !! fixed link offsets (n)
@@ -2694,12 +3211,42 @@ contains
         real(dp), intent(out) :: dmu(:)      !! derivative of mean w.r.t. link (n)
         real(dp), intent(out) :: z(:)        !! Pearson residuals (n)
         logical, intent(out) :: ok          !! valid moments
-        real(dp) :: eta(size(y))
+        real(dp), intent(in), optional :: alpha,var_power
+        character(len=*), intent(in), optional :: link
+        real(dp) :: eta(size(y)),a,power
+        integer :: i
+        a=1.0_dp
+        power=1.5_dp
+        if (present(alpha)) a=alpha
+        if (present(var_power)) power=var_power
         eta=matmul(x,beta)+offset
         ok=.true.
         if (.not. all(ieee_is_finite(eta))) then
             ok=.false.
             return
+        end if
+        if (present(link)) then
+            if (gee_new_link(family,link)) then
+                do i=1,size(y)
+                    ! Limit pathological intermediate values before evaluating link powers.
+                    if (link=='inverse'.and.abs(eta(i))<1.0e-60_dp) then
+                        ok=.false.; return
+                    end if
+                    if (link=='log'.and.abs(eta(i))>120.0_dp) then
+                        ok=.false.; return
+                    end if
+                    call glm_prediction_mean(family,link,a,1.0_dp,eta(i),mu(i),dmu(i),ok)
+                    if (.not.ok) return
+                end do
+                v=1.0_dp
+                if (family=='binomial') v=mu*(1.0_dp-mu)
+                if (any(v<=0.0_dp)) then
+                    ok=.false.; return
+                end if
+                z=(y-mu)/sqrt(v)
+                ok=all(ieee_is_finite(z))
+                return
+            end if
         end if
         select case (trim(family))
         case ('gaussian')
@@ -2718,6 +3265,18 @@ contains
             mu=exp(max(-30.0_dp,eta))
             v=max(1.0e-12_dp,mu)
             dmu=mu
+        case ('gamma','inverse_gaussian','negative_binomial','tweedie')
+            ! Do not clip the log link: clipping would change the score.
+            if (any(abs(eta)>30.0_dp)) then
+                ok=.false.
+                return
+            end if
+            mu=exp(eta)
+            dmu=mu
+            v=gee_log_variance(family,mu,a,power)
+        case default
+            ok=.false.
+            return
         end select
         z=(y-mu)/sqrt(v)
         ok=all(ieee_is_finite(z))
@@ -2948,7 +3507,9 @@ contains
         real(dp), intent(in), optional :: offset(:) !! new fixed offsets (m)
         real(dp), allocatable :: mu(:)      !! response means (m)
         real(dp), allocatable :: eta(:)
-        integer :: n
+        integer :: n,i
+        real(dp) :: der
+        logical :: ok
         n=size(x,1)
         allocate(mu(n))
         mu=ieee_value(1.0_dp,ieee_quiet_nan)
@@ -2959,6 +3520,15 @@ contains
             if (size(offset)/=n) return
             eta=eta+offset
         end if
+        if (gee_new_link(self%family,self%link)) then
+            do i=1,n
+                if (self%link=='inverse'.and.abs(eta(i))<1.0e-60_dp) cycle
+                if (self%link=='log'.and.abs(eta(i))>120.0_dp) cycle
+                call glm_prediction_mean(self%family,self%link,self%alpha,1.0_dp,eta(i),mu(i),der,ok)
+                if (.not.ok) mu(i)=ieee_value(0.0_dp,ieee_quiet_nan)
+            end do
+            return
+        end if
         select case (self%family)
         case ('gaussian')
             mu=eta
@@ -2967,6 +3537,10 @@ contains
         case ('poisson')
             if (maxval(eta)>30.0_dp) return
             mu=exp(max(-30.0_dp,eta))
+        case ('gamma','inverse_gaussian','negative_binomial','tweedie')
+            if (.not.all(ieee_is_finite(eta))) return
+            if (any(abs(eta)>30.0_dp)) return
+            mu=exp(eta)
         end select
     end function gee_predict
 end module statsmodels_gee

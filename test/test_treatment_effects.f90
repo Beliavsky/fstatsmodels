@@ -71,7 +71,7 @@ program test_treatment_effects
             if (bad%status/=0) error stop 'RA should not need propensity'
             call check(bad%ate,reference(1,4),'RA without propensity',case_id,1.0e-8_dp)
             bad=teffects_fit(y,x,treatment,'aipw',propensity=p,effect_group=1)
-            if (bad%status==0) error stop 'AIPW accepted ATT target'
+            if (bad%status/=0.or..not.bad%inference_valid) error stop 'AIPW ATT target failed'
             bad=teffects_fit(y,x,treatment,'unknown',propensity=p)
             if (bad%status==0) error stop 'Accepted unknown treatment method'
             bad=teffects_fit(y(:3),x(:3,:),treatment(:3),'ra')

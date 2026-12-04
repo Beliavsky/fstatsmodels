@@ -1,9 +1,13 @@
 ! SPDX-License-Identifier: MIT
-! Canonical GLM score tests with efficient-score nuisance projection.
+! GLM score tests with efficient-score nuisance projection.
+! General family/link score and Hessian factors follow statsmodels 0.14.6.
 module statsmodels_glm_score
     use, intrinsic :: iso_fortran_env, only: real64
     use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_quiet_nan
     use statsmodels_glm, only: glm_results, glm_binomial, glm_poisson
+    use statsmodels_glm_power, only: glm_power_results, glm_gaussian, glm_gamma, glm_inverse_gaussian, glm_tweedie
+    use statsmodels_glm_negative_binomial, only: glm_negative_binomial, glm_negative_binomial_results
+    use statsmodels_glm_score_core, only: glm_score_test_result, glm_score_test_from_eta, weighted_columns, orthogonalize
     use statsmodels_glm_constrained, only: glm_constrained_results, glm_fit_constrained
     use statsmodels_regression, only: add_constant
     use scifort_incomplete_gamma, only: gammaincc
@@ -11,18 +15,10 @@ module statsmodels_glm_score
     implicit none
     private
     integer, parameter :: dp=real64
-    real(dp), parameter :: rank_tol=1.0e-12_dp
     public :: glm_score_test, glm_score_test_constrained, glm_score_test_from_null, glm_score_test_result
 
-    type :: glm_score_test_result
-        real(dp) :: statistic=0.0_dp, pvalue=1.0_dp, null_score_norm=0.0_dp
-        integer :: df=0, rank_null=0, rank_full=0, null_fit_status=-1
-        integer :: status=1 ! 0 success; 1 invalid; 2 null fit; 3 no tested directions; 4 singular covariance
-        character(len=12) :: cov_type='nonrobust'
-        character(len=160) :: message='Not evaluated'
-        real(dp), allocatable :: null_params(:), fittedvalues(:)
-        real(dp), allocatable :: efficient_score(:), score_covariance(:,:)
-    end type
+    public :: glm_score_test_general, glm_score_test_from_eta
+
 contains
     function glm_score_test(y,x,exog_extra,family,add_intercept,offset,cov_type,max_iter,tol, &
                             statsmodels_compat) result(res)
@@ -259,61 +255,115 @@ contains
         res%message='OK'
     end function
 
-    subroutine weighted_columns(x,w,a)
-        real(dp), intent(in) :: x(:,:)
-        real(dp), intent(in) :: w(:)
-        real(dp), allocatable, intent(out) :: a(:,:)
-        real(dp) :: scale,length
-        integer :: j
-        allocate(a(size(x,1),size(x,2)))
-        a=0.0_dp
-        do j=1,size(x,2)
-            scale=maxval(abs(x(:,j)))
-            if (scale<=0.0_dp) cycle
-            a(:,j)=(x(:,j)/scale)*(w/maxval(w))
-            length=norm2(a(:,j))
-            if (length>0.0_dp) a(:,j)=a(:,j)/length
-        end do
-    end subroutine
+    function glm_score_test_general(y,x,exog_extra,family,link,add_intercept,offset,exposure, &
+        freq_weights,var_weights,n_trials,variance_power,link_power,nb_alpha,cov_type,observed, &
+        statsmodels_compat,max_iter,tol,start_params,hypothesis) result(res)
+        !! Fit a null GLM and jointly test omitted regressors. y is a proportion for grouped binomial.
+        real(dp), intent(in) :: y(:),x(:,:),exog_extra(:,:)
+        character(len=*), intent(in) :: family,link
+        logical, intent(in), optional :: add_intercept,observed,statsmodels_compat
+        real(dp), intent(in), optional :: offset(:),exposure(:),freq_weights(:),var_weights(:),n_trials(:)
+        real(dp), intent(in), optional :: variance_power,link_power,nb_alpha,tol,start_params(:)
+        character(len=*), intent(in), optional :: cov_type,hypothesis
+        integer, intent(in), optional :: max_iter
+        type(glm_score_test_result) :: res
+        type(glm_results) :: fit
+        type(glm_power_results) :: pf
+        type(glm_negative_binomial_results) :: nf
+        real(dp), allocatable :: design(:,:),fixed(:),params(:),counts(:,:),eta(:)
+        real(dp) :: phi,vp
+        real(dp), allocatable :: power_arg
+        integer :: n,status
+        character(len=180) :: msg
+        res%statistic=ieee_value(0.0_dp,ieee_quiet_nan)
+        res%pvalue=res%statistic
+        n=size(y)
+        res%message='Invalid response or design shape'
+        if (n<3.or.size(x,1)/=n.or.size(exog_extra,1)/=n) return
+        if (.not.all(ieee_is_finite(y)).or..not.all(ieee_is_finite(x)).or..not.all(ieee_is_finite(exog_extra))) return
+        design=x
+        if (present(add_intercept)) then
+            if (add_intercept) design=add_constant(x)
+        end if
+        allocate(fixed(n))
+        fixed=0.0_dp
+        if (present(offset)) then
+            if (size(offset)/=n.or..not.all(ieee_is_finite(offset))) return
+            fixed=offset
+        end if
+        if (present(exposure)) then
+            res%message='Exposure requires a non-binomial log link and positive values'
+            if (link/='log'.or.family=='binomial'.or.size(exposure)/=n) return
+            if (.not.all(ieee_is_finite(exposure)).or.any(exposure<=0.0_dp)) return
+            fixed=fixed+log(exposure)
+        end if
+        if (present(n_trials)) then
+            res%message='Binomial trials must be finite positive counts, matching the response'
+            if (family/='binomial'.or.size(n_trials)/=n) return
+            if (.not.all(ieee_is_finite(n_trials)).or.any(n_trials<=0.0_dp)) return
+            if (any(n_trials/=anint(n_trials)).or.any(y<0.0_dp.or.y>1.0_dp)) return
+            allocate(counts(n,2))
+            counts(:,1)=anint(y*n_trials)
+            if (any(abs(y*n_trials-counts(:,1))>1.0e-8_dp*(1.0_dp+abs(counts(:,1))))) return
+            counts(:,2)=n_trials-counts(:,1)
+        end if
+        vp=1.5_dp
+        if (present(variance_power)) vp=variance_power
+        if (link=='power'.and.present(link_power)) power_arg=link_power
+        select case(family)
+        case('binomial')
+            if (present(n_trials)) then
+                fit=glm_binomial(counts,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                    var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+            else
+                fit=glm_binomial(y,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                    var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+            end if
+            status=fit%status; msg=fit%message; phi=fit%scale
+            if (status==0) params=fit%params
+        case('poisson')
+            fit=glm_poisson(y,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+            status=fit%status; msg=fit%message; phi=fit%scale
+            if (status==0) params=fit%params
+        case('gaussian')
+            pf=glm_gaussian(y,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+        case('gamma')
+            pf=glm_gamma(y,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+        case('inverse_gaussian')
+            pf=glm_inverse_gaussian(y,design,offset=fixed,link=link,freq_weights=freq_weights, &
+                var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+        case('tweedie')
+            pf=glm_tweedie(y,design,vp,offset=fixed,link=link,link_power=power_arg,freq_weights=freq_weights, &
+                var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+        case('negative_binomial')
+            nf=glm_negative_binomial(y,design,alpha=nb_alpha,offset=fixed,link=link,link_power=power_arg, &
+                freq_weights=freq_weights,var_weights=var_weights,max_iter=max_iter,tol=tol,start_params=start_params)
+            status=nf%status; msg=nf%message; phi=nf%scale
+            if (status==0) params=nf%params
+        case default
+            res%message='Unsupported GLM family'
+            return
+        end select
+        select case(family)
+        case('gaussian','gamma','inverse_gaussian','tweedie')
+            status=pf%status; msg=pf%message; phi=pf%scale
+            if (status==0) params=pf%params
+        end select
+        if (status/=0) then
+            res%status=2; res%null_fit_status=status
+            res%message='Null GLM: '//trim(msg)
+            return
+        end if
+        eta=matmul(design,params)+fixed
+        res=glm_score_test_from_eta(y,eta,design,exog_extra,family,link,scale=phi, &
+            freq_weights=freq_weights,var_weights=var_weights,n_trials=n_trials,variance_power=vp, &
+            link_power=link_power,nb_alpha=nb_alpha,cov_type=cov_type,observed=observed, &
+            statsmodels_compat=statsmodels_compat,hypothesis=hypothesis)
+        res%null_fit_status=status
+        res%null_params=params
+    end function
 
-    subroutine orthogonalize(a,rank)
-        !! Pivoted twice-reorthogonalized Gram-Schmidt on prescaled columns.
-        !! Do not rescale residual columns after nuisance projection.
-        real(dp), intent(inout) :: a(:,:)
-        integer, intent(out) :: rank
-        real(dp), allocatable :: tmp(:)
-        real(dp) :: best,length
-        integer :: j,l,pivot,pass,h
-        allocate(tmp(size(a,1)))
-        rank=0
-        do j=1,min(size(a,1),size(a,2))
-            best=0.0_dp
-            pivot=j
-            do l=j,size(a,2)
-                length=norm2(a(:,l))
-                if (length>best) then
-                    best=length
-                    pivot=l
-                end if
-            end do
-            if (best<=rank_tol) exit
-            tmp=a(:,j)
-            a(:,j)=a(:,pivot)
-            a(:,pivot)=tmp
-            do pass=1,2
-                do h=1,j-1
-                    a(:,j)=a(:,j)-a(:,h)*dot_product(a(:,h),a(:,j))
-                end do
-            end do
-            length=norm2(a(:,j))
-            if (length<=rank_tol) exit
-            a(:,j)=a(:,j)/length
-            rank=j
-            do l=j+1,size(a,2)
-                do pass=1,2
-                    a(:,l)=a(:,l)-a(:,j)*dot_product(a(:,j),a(:,l))
-                end do
-            end do
-        end do
-    end subroutine
 end module statsmodels_glm_score

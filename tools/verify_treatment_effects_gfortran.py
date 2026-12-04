@@ -38,13 +38,23 @@ else:
 objs=[]
 for i,src in enumerate(order,1):
     obj=BUILD/(src.stem+'.o')
-    if not obj.exists() or obj.stat().st_mtime<src.stat().st_mtime:
+    dependencies = {providers[m.lower()] for m in USE.findall(src.read_text(errors='replace'))
+                    if m.lower() in providers and providers[m.lower()] != src}
+    if (not obj.exists() or obj.stat().st_mtime_ns < src.stat().st_mtime_ns
+            or any(obj.stat().st_mtime_ns < (BUILD/(dep.stem+'.o')).stat().st_mtime_ns
+                   for dep in dependencies)):
         print(f'Compiling library {i}/{len(order)}: {src.relative_to(ROOT)}',flush=True)
         subprocess.run(['gfortran',*FLAGS,'-I'+str(BUILD),'-J'+str(BUILD),
                         '-c',str(src),'-o',str(obj)],cwd=BUILD,check=True)
     objs.append(str(obj))
 for src,fixture in [(ROOT/'test'/'test_treatment_effects.f90',ROOT/'test'/'fixtures'/'treatment_effects_reference.dat'),
-                    (ROOT/'example'/'treatment_effects_example.f90',None)]:
+                    (ROOT/'test'/'test_teffects_gmm.f90',ROOT/'test'/'fixtures'/'teffects_gmm_reference.dat'),
+                    (ROOT/'test'/'test_teffects_targets.f90',ROOT/'test'/'fixtures'/'teffects_targets_reference.dat'),
+                    (ROOT/'test'/'test_teffects_diagnostics.f90',ROOT/'test'/'fixtures'/'teffects_diagnostics_reference.dat'),
+                    (ROOT/'test'/'test_teffects_probit.f90',ROOT/'test'/'fixtures'/'teffects_probit_reference.dat'),
+                    (ROOT/'example'/'treatment_effects_example.f90',None),
+                    (ROOT/'example'/'teffects_diagnostics_example.f90',None),
+                    (ROOT/'example'/'teffects_probit_example.f90',None)]:
     exe=BUILD/(src.stem+'.exe')
     subprocess.run(['gfortran',*FLAGS,'-I'+str(BUILD),'-J'+str(BUILD),
                     str(src),*objs,'-o',str(exe)],cwd=BUILD,check=True)
@@ -53,7 +63,8 @@ if args.all:
     count=0
     for src in [*sorted((ROOT/'test').glob('*.f90')),*sorted((ROOT/'example').glob('*.f90'))]:
         obj=BUILD/('check_'+src.stem+'.o')
-        if not obj.exists() or obj.stat().st_mtime<src.stat().st_mtime:
+        if (not obj.exists() or obj.stat().st_mtime_ns < src.stat().st_mtime_ns
+                or any(obj.stat().st_mtime_ns < Path(lib).stat().st_mtime_ns for lib in objs)):
             subprocess.run(['gfortran',*FLAGS,'-I'+str(BUILD),'-J'+str(BUILD),
                             '-c',str(src),'-o',str(obj)],cwd=BUILD,check=True)
         count+=1

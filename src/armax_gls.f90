@@ -48,7 +48,7 @@ module statsmodels_armax_gls
         procedure :: predict => armax_gls_predict
     end type armax_gls_results
 contains
-    function armax_gls_fit(y,x,ar_order,ma_order,arma_estimator,n_iter,max_iter,tol,add_intercept) result(res)
+    function armax_gls_fit(y,x,ar_order,ma_order,arma_estimator,n_iter,max_iter,tol,add_intercept,m) result(res)
         !! Estimate y=X*b + ARMA(p,q) disturbances via feasible GLS.
         !! Nonseasonal, undifferenced ARMA; X can have zero columns when adding intercept.
         real(dp), intent(in) :: y(:)                 !! Time-ordered response (n)
@@ -60,6 +60,7 @@ contains
         integer, optional, intent(in) :: max_iter    !! Maximum GLS steps absent n_iter, default 50
         real(dp), optional, intent(in) :: tol       !! Relative maximum coefficient change for convergence, default 1e-8
         logical, optional, intent(in) :: add_intercept !! Append constant unless present (default true)
+        integer, optional, intent(in) :: m           !! Innovations recursion level (only for innovations)
         type(armax_gls_results) :: res             !! Fitted coefficients and ARMA error estimates
         type(regression_results) :: initial
         type(gls_results) :: gls_result
@@ -109,12 +110,15 @@ contains
         case ('yule_walker','burg')
             if (p<=0.or.q/=0) return
         case ('innovations')
-            if (q<=0.or.p/=0) return
+            if (present(m)) then
+                if (m<p+q.or.m>=n.or.m>1024) return
+            end if
         case ('hannan_rissanen','innovations_mle')
             continue
         case default
             return
         end select
+        if (present(m).and.method/='innovations') return
         initial=ols(y,design)
         if (initial%status/=0.or.initial%rank/=k) then
             res%status=3
@@ -151,13 +155,13 @@ contains
                 end if
                 ar=burg%ar;variance=burg%sigma2
             case ('innovations')
-                inv=innovations(y-matmul(design,beta),ma_order=q,demean=.false.)
+                inv=innovations(y-matmul(design,beta),ma_order=q,demean=.false.,ar_order=p,m=m)
                 if (inv%status/=0) then
-                    res%message='MA innovations estimation failed: '//trim(inv%message)
+                    res%message='ARMA innovations estimation failed: '//trim(inv%message)
                     res%status=2
                     return
                 end if
-                ma=inv%coefficients(q);variance=inv%sigma2(q+1)
+                ar=inv%ar_coefficients(q);ma=inv%coefficients(q);variance=inv%sigma2(q+1)
             case ('hannan_rissanen')
                 hr=hannan_rissanen(y-matmul(design,beta),ar_order=p,ma_order=q,demean=.false.)
                 if (hr%status/=0) then

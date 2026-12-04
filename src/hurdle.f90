@@ -3,12 +3,13 @@
 ! Censored-Poisson or censored-NB-P zero model, truncated Poisson/NB-P main model.
 module statsmodels_hurdle
     use, intrinsic :: iso_fortran_env, only: real64
-    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_negative_inf
+    use, intrinsic :: ieee_arithmetic, only: ieee_is_finite, ieee_value, ieee_negative_inf, ieee_quiet_nan
     use statsmodels_count_restricted, only: count_joint_wald_results, count_joint_wild_results, &
         count_joint_region_results, count_joint_wald_test, count_joint_wild_refit, count_joint_invert_wild, &
         count_restricted_wild_results, count_restricted_wild_refit, &
         count_bootstrap_confidence_set, count_invert_restricted_wild, &
         count_parametric_lr_results, count_parametric_lr_refit, count_simulate_model, count_invert_parametric_lr
+    use statsmodels_conditional_enet, only: conditional_enet_result, fit_conditional_enet
     use statsmodels_regression, only: ols, add_constant, regression_results
     use statsmodels_truncated_negbin, only: ordinary_nb_terms, ordinary_poisson_start
     use statsmodels_count_margins, only: count_marginal_effects, add_count_marginal_inference, &
@@ -16,7 +17,7 @@ module statsmodels_hurdle
         count_unique_groups, count_unique_pairs, &
         count_wild_bootstrap_results, count_wild_cluster_bootstrap
     use statsmodels_zero_inflated, only: zero_inflated_diagnostics
-    use scifort_linalg, only: cholesky_lower, solve_lower, linalg_status_success
+    use scifort_linalg, only: cholesky_lower, solve_lower, linalg_status_success, symmetric_eigen_jacobi
     use scifort_incomplete_gamma, only: gammaincc
     use scifort_incomplete_beta, only: betainc
     use scifort_normal, only: normal_ppf
@@ -27,6 +28,7 @@ module statsmodels_hurdle
     real(dp), parameter :: sqrt2=1.4142135623730950488016887242097_dp
     public :: hurdle_poisson_fit, hurdle_negative_binomial_fit, hurdle_results
     public :: hurdle_negative_binomial_p_fit
+    public :: hurdle_fit_regularized, hurdle_regularized_results, hurdle_l1_diagnostics
     interface hurdle_negative_binomial_p_fit
         module procedure hurdle_negative_binomial_fit
     end interface
@@ -98,7 +100,56 @@ module statsmodels_hurdle
         procedure :: parametric_lr_bootstrap => hurdle_parametric_lr_bootstrap
         procedure :: parametric_lr_confidence_set => hurdle_parametric_lr_confidence_set
     end type hurdle_results
+    type :: hurdle_l1_diagnostics
+        real(dp), allocatable :: alpha(:),score(:)
+        integer, allocatable :: selected(:)
+        logical, allocatable :: trimmed(:)
+        real(dp) :: penalty=0.0_dp,objective=0.0_dp,kkt_inf_norm=huge(1.0_dp)
+        logical :: covariance_valid=.false.
+    end type hurdle_l1_diagnostics
+    type, extends(hurdle_results) :: hurdle_regularized_results
+        type(hurdle_l1_diagnostics) :: regularization
+    end type hurdle_regularized_results
 contains
+    function hurdle_fit_regularized(y,x,alpha,alpha_vector,dist,zero_dist,p,pzero, &
+            exog_zero,add_intercept,offset,exposure,start_params,max_iter,tol) result(fit)
+        !! Sum-likelihood L1 penalty, ordered as zero coefficients, optional
+        !! zero dispersion, main coefficients, optional main dispersion.
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), optional, intent(in) :: alpha
+        real(dp), optional, intent(in) :: alpha_vector(:)
+        character(len=*), optional, intent(in) :: dist
+        character(len=*), optional, intent(in) :: zero_dist
+        integer, optional, intent(in) :: p
+        integer, optional, intent(in) :: pzero
+        real(dp), optional, intent(in) :: exog_zero(:,:)
+        logical, optional, intent(in) :: add_intercept
+        real(dp), optional, intent(in) :: offset(:)
+        real(dp), optional, intent(in) :: exposure(:)
+        real(dp), optional, intent(in) :: start_params(:)
+        integer, optional, intent(in) :: max_iter
+        real(dp), optional, intent(in) :: tol
+        type(hurdle_regularized_results) :: fit
+        character(len=8) :: model
+        real(dp) :: tolerance
+        model='hpoisson'
+        if (present(dist)) then
+            select case (trim(dist))
+            case ('poisson')
+            case ('negbin')
+                model='hnb2'
+            case default
+                fit%message='dist must be poisson or negbin'
+                return
+            end select
+        end if
+        tolerance=1.0e-8_dp
+        if (present(tol)) tolerance=tol
+        call fit_hurdle(y,x,model,fit%hurdle_results,exog_zero,add_intercept,max_iter,tolerance, &
+            offset,exposure,zero_dist,p=p,pzero=pzero,regularization=fit%regularization, &
+            alpha_l1=alpha,alpha_vector=alpha_vector,start_params=start_params)
+    end function hurdle_fit_regularized
     function hurdle_poisson_fit(y,x,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
             groups,cluster_correction,groups2,pzero) result(fit)
         !! Censored Poisson (default) or NB-P zero component; zero-truncated Poisson count.
@@ -143,7 +194,7 @@ contains
             groups,cluster_correction,groups2,p=p,pzero=pzero)
     end function hurdle_negative_binomial_fit
     subroutine fit_hurdle(y,x,model,fit,exog_zero,add_intercept,max_iter,tol,offset,exposure,zero_dist,cov_type, &
-            groups,cluster_correction,groups2,p,pzero)
+            groups,cluster_correction,groups2,p,pzero,regularization,alpha_l1,alpha_vector,start_params)
         real(dp), intent(in) :: y(:)                     !! counts, n
         real(dp), intent(in) :: x(:,:)                   !! count predictors
         character(len=*), intent(in) :: model           !! 'hpoisson', 'hnb1' or 'hnb2'
@@ -161,6 +212,10 @@ contains
         integer, optional, intent(in) :: groups2(:) !! (n) second cluster IDs, cov_type=cluster2 only
         integer, optional, intent(in) :: p !! NB variance power (1 or 2)
         integer, optional, intent(in) :: pzero !! NB variance power (1 or 2)
+        type(hurdle_l1_diagnostics), optional, intent(out) :: regularization
+        real(dp), optional, intent(in) :: alpha_l1
+        real(dp), optional, intent(in) :: alpha_vector(:)
+        real(dp), optional, intent(in) :: start_params(:)
         real(dp), allocatable :: design(:,:),z(:,:),off(:),theta(:),cov(:,:),mu(:),lambda(:),score(:),scores_i(:,:)
         real(dp) :: pi0,tolerance,average,var_y,alpha_start,scale,ll
         integer :: n,k,q,m,i,j,info,maxit,np,nzextra,ibeta,izalpha
@@ -412,6 +467,11 @@ contains
             alpha_start=max(0.20_dp,min(2.0_dp,(var_y-average)/max(1.0_dp,average**fit%p)))
             theta(m)=log(alpha_start)
         end if
+        if (present(regularization)) then
+            call fit_hurdle_l1(y,design,z,off,theta,fit,regularization,maxit,tolerance, &
+                alpha_l1,alpha_vector,start_params)
+            return
+        end if
         call optimize_hurdle(y,design,z,off,fit%model,fit%pzero,theta,maxit,tolerance, &
             fit%iterations,fit%gradient_inf_norm,success)
         if (maxit>=30 .and. fit%gradient_inf_norm>tolerance) &
@@ -515,6 +575,317 @@ contains
         fit%status=0
         fit%message='OK'
     end subroutine fit_hurdle
+    subroutine fit_hurdle_l1(y,x,z,off,theta,fit,reg,maxit,tolerance,alpha_l1,alpha_vector,start_params)
+        real(dp), intent(in) :: y(:)
+        real(dp), intent(in) :: x(:,:)
+        real(dp), intent(in) :: z(:,:)
+        real(dp), intent(in) :: off(:)
+        real(dp), intent(inout) :: theta(:)
+        type(hurdle_results), intent(inout) :: fit
+        type(hurdle_l1_diagnostics), intent(out) :: reg
+        integer, intent(in) :: maxit
+        real(dp), intent(in) :: tolerance
+        real(dp), optional, intent(in) :: alpha_l1
+        real(dp), optional, intent(in) :: alpha_vector(:)
+        real(dp), optional, intent(in) :: start_params(:)
+        type(conditional_enet_result) :: sol,gate_start,retry
+        real(dp) :: a(size(theta)),l1(size(theta)),jac(size(theta)),raw(size(theta)),nan,ll,dn,err
+        real(dp) :: alternative(size(theta)),c
+        real(dp), allocatable :: score(:),info(:,:),cov(:,:),l(:,:),e(:),v(:),w(:),mu(:),lambda(:)
+        logical :: extra(size(theta)),active(size(theta)),ok
+        integer :: m,k,q,i,j,h,r,stat,ibeta
+        m=size(theta)
+        k=size(x,2)
+        q=size(z,2)
+        dn=real(size(y),dp)
+        ibeta=q+1+merge(1,0,fit%pzero>0)
+        extra=.false.
+        if (fit%pzero>0) extra(q+1)=.true.
+        if (fit%p>0) extra(m)=.true.
+        a=0.0_dp
+        if (present(alpha_l1).and.present(alpha_vector)) then
+            fit%message='Specify alpha or alpha_vector, not both'
+            return
+        end if
+        if (present(alpha_l1)) then
+            if (.not.ieee_is_finite(alpha_l1).or.alpha_l1<0.0_dp) then
+                fit%message='alpha must be finite and nonnegative'
+                return
+            end if
+            where (.not.extra) a=alpha_l1
+        end if
+        if (present(alpha_vector)) then
+            if (size(alpha_vector)/=m) then
+                fit%message='alpha_vector must match the combined parameter vector'
+                return
+            end if
+            a=alpha_vector
+        end if
+        if (.not.all(ieee_is_finite(a)).or.any(a<0.0_dp)) then
+            fit%message='Penalties must be finite and nonnegative'
+            return
+        end if
+        if (present(start_params)) then
+            if (size(start_params)/=m) then
+                fit%message='start_params length mismatch'
+                return
+            end if
+            if (.not.all(ieee_is_finite(start_params)).or.any(start_params<=0.0_dp.and.extra)) then
+                fit%message='Starts must be finite with strictly positive NB dispersion'
+                return
+            end if
+            theta=start_params
+            where (extra) theta=log(max(theta,tiny(1.0_dp)))
+        end if
+        reg%alpha=a
+        ! A constant NB2 gate predictor provides almost no dispersion
+        ! identification. Seed it from a censored-Poisson regression so
+        ! the subsequent NB2 optimization begins with varying means.
+        if (fit%pzero==2.and..not.present(start_params)) then
+            gate_start=fit_conditional_enet(evaluate_gate,q,size(y),alpha_vector=a(1:q)/dn, &
+                start_params=theta(1:q),max_iter=maxit,tol=max(1.0e-9_dp,tolerance))
+            if (allocated(gate_start%params)) theta(1:q)=gate_start%params
+        end if
+        ! The shared solver divides the likelihood by n.  Convert the upstream
+        ! SUM-likelihood penalty accordingly.  NB dispersion stays positive in
+        ! log coordinates; its penalty is a smooth a*exp(theta) term instead.
+        l1=a/dn
+        where (extra) l1=0.0_dp
+        sol=fit_conditional_enet(evaluate,m,size(y),alpha_vector=l1,start_params=theta, &
+            max_iter=maxit,tol=max(1.0e-12_dp,0.01_dp*tolerance))
+        fit%iterations=sol%iterations
+        if (fit%pzero==2.and..not.present(start_params)) then
+            if (.not.kkt_pass(sol)) then
+                ! Retry from a dispersion-aware, steeper gate start. Only
+                ! accept a retry that satisfies the raw KKT conditions.
+                alternative=theta
+                alternative(1:q)=1.5_dp*theta(1:q)
+                alternative(q+1)=log(1.5_dp)
+                do j=1,q
+                    c=z(1,j)
+                    if (abs(c)>1.0e-12_dp.and.maxval(abs(z(:,j)-c))<1.0e-12_dp*abs(c)) then
+                        alternative(j)=alternative(j)+0.35_dp/c
+                        exit
+                    end if
+                end do
+                retry=fit_conditional_enet(evaluate,m,size(y),alpha_vector=l1,start_params=alternative, &
+                    max_iter=maxit,tol=max(1.0e-12_dp,0.01_dp*tolerance))
+                fit%iterations=fit%iterations+retry%iterations
+                if (kkt_pass(retry)) sol=retry
+            end if
+        end if
+        if (.not.allocated(sol%params)) then
+            fit%status=2
+            fit%message=sol%message
+            return
+        end if
+        theta=sol%params
+        call hurdle_loglike_score(y,x,z,off,fit%model,fit%pzero,theta,ll,score,ok,information=info)
+        if (.not.ok) then
+            fit%status=2
+            fit%message='Invalid likelihood at penalized estimate'
+            return
+        end if
+        raw=theta
+        where (extra) raw=exp(min(theta,5.0_dp))
+        jac=1.0_dp
+        where (extra) jac=raw
+        ! Convert observed information to raw dispersion coordinates. At a
+        ! penalized optimum the raw likelihood score is generally nonzero.
+        do j=1,m
+            if (extra(j)) info(j,j)=info(j,j)+score(j)
+        end do
+        do j=1,m
+            info(:,j)=info(:,j)/(jac*jac(j))
+        end do
+        score=score/jac
+        reg%score=score
+        err=0.0_dp
+        do j=1,m
+            if (raw(j)==0.0_dp) then
+                err=max(err,max(0.0_dp,abs(score(j))-a(j)))
+            else
+                err=max(err,abs(score(j)-sign(a(j),raw(j))))
+            end if
+        end do
+        reg%kkt_inf_norm=err/dn
+        reg%penalty=sum(a*abs(raw))
+        reg%objective=-ll+reg%penalty
+        active=(raw/=0.0_dp).or.(a==0.0_dp)
+        reg%selected=pack([(j,j=1,m)],active)
+        reg%trimmed=.not.active
+        fit%params=raw
+        fit%llf=ll
+        fit%gradient_inf_norm=maxval(abs(score))
+        ! An interior NB optimum is required; do not treat a vanishing log-
+        ! dispersion gradient at the numerical boundary as convergence.
+        fit%converged=reg%kkt_inf_norm<=tolerance.and.sol%status/=3
+        if (.not.fit%converged) then
+            fit%status=2
+            fit%message='Penalized optimizer did not satisfy raw-parameter KKT conditions'
+            return
+        end if
+        r=size(reg%selected)
+        nan=ieee_value(0.0_dp,ieee_quiet_nan)
+        allocate(fit%cov_params(m,m),fit%bse(m),fit%zvalues(m),fit%pvalues(m))
+        fit%cov_params=nan
+        fit%bse=nan
+        fit%zvalues=nan
+        fit%pvalues=nan
+        ! Observed information restricted to retained coefficients, not a
+        ! post-selection unpenalized regression. Trimmed entries remain NaN.
+        reg%covariance_valid=r==0
+        if (r>0) then
+            allocate(cov(r,r),l(r,r),e(r),v(r),w(r))
+            cov=info(reg%selected,reg%selected)
+            cov=0.5_dp*(cov+transpose(cov))
+            call cholesky_lower(cov,l,stat)
+            if (stat==linalg_status_success) then
+                do j=1,r
+                    e=0.0_dp
+                    e(j)=1.0_dp
+                    call solve_lower(l,e,v,stat)
+                    if (stat/=linalg_status_success) exit
+                    do i=r,1,-1
+                        w(i)=(v(i)-dot_product(l(i+1:r,i),w(i+1:r)))/l(i,i)
+                    end do
+                    cov(:,j)=w
+                end do
+                if (stat==linalg_status_success.and.all(ieee_is_finite(cov))) then
+                    reg%covariance_valid=all([(cov(i,i)>0.0_dp,i=1,r)])
+                    if (reg%covariance_valid) then
+                        fit%cov_params(reg%selected,reg%selected)=0.5_dp*(cov+transpose(cov))
+                        do h=1,r
+                            j=reg%selected(h)
+                            fit%bse(j)=sqrt(cov(h,h))
+                            fit%zvalues(j)=raw(j)/fit%bse(j)
+                            fit%pvalues(j)=erfc(abs(fit%zvalues(j))/sqrt2)
+                        end do
+                    end if
+                end if
+            end if
+        end if
+        fit%cov_params_nonrobust=fit%cov_params
+        if (fit%pzero>0) fit%alpha_zero=raw(q+1)
+        if (fit%p>0) fit%alpha=raw(m)
+        mu=exp(matmul(x,raw(ibeta:ibeta+k-1))+off)
+        lambda=exp(matmul(z,raw(1:q))+off)
+        fit%zero_mean=lambda
+        fit%main_mean=mu
+        fit%prob_zero=exp(base_logp0(lambda,fit%alpha_zero,fit%pzero))
+        fit%fittedvalues=hurdle_mean_vector(lambda,mu,fit%alpha,fit%alpha_zero,fit%p,fit%pzero)
+        fit%resid_response=y-fit%fittedvalues
+        fit%df_resid=size(y)-r
+        fit%aic=-2.0_dp*ll+2.0_dp*real(r,dp)
+        fit%bic=-2.0_dp*ll+log(dn)*real(r,dp)
+        ! Do not populate the ordinary-MLE bootstrap fields. Its refitting
+        ! and inference procedures do not account for the L1 selection.
+        fit%status=0
+        fit%message='OK (penalized fit)'
+        if (.not.reg%covariance_valid) fit%message='Penalized fit converged; selected information singular'
+    contains
+        logical function kkt_pass(candidate) result(pass)
+            type(conditional_enet_result), intent(in) :: candidate
+            real(dp), allocatable :: g(:)
+            real(dp) :: val,e,b(m),jaco(m)
+            logical :: valid
+            integer :: j
+            pass=.false.
+            if (.not.allocated(candidate%params)) return
+            call hurdle_loglike_score(y,x,z,off,fit%model,fit%pzero,candidate%params,val,g,valid)
+            if (.not.valid) return
+            b=candidate%params
+            where (extra) b=exp(min(b,5.0_dp))
+            jaco=1.0_dp
+            where (extra) jaco=b
+            g=g/jaco
+            e=0.0_dp
+            do j=1,m
+                if (b(j)==0.0_dp) then
+                    e=max(e,max(0.0_dp,abs(g(j))-a(j)))
+                else
+                    e=max(e,abs(g(j)-sign(a(j),b(j))))
+                end if
+            end do
+            pass=e/dn<=tolerance
+        end function kkt_pass
+        subroutine evaluate_gate(b,val,s,curv,valid)
+            real(dp), intent(in) :: b(:)
+            real(dp), intent(out) :: val
+            real(dp), intent(out) :: s(:)
+            real(dp), intent(out) :: curv(:,:)
+            logical, intent(out) :: valid
+            real(dp) :: eta(size(y)),lambda,d,r,gi,hi
+            integer :: i,j
+            eta=matmul(z,b)+off
+            valid=.false.
+            if (.not.all(ieee_is_finite(eta)).or.any(abs(eta)>26.0_dp)) return
+            val=0.0_dp
+            s=0.0_dp
+            curv=0.0_dp
+            do i=1,size(y)
+                lambda=exp(eta(i))
+                if (y(i)==0.0_dp) then
+                    val=val-lambda
+                    gi=-lambda
+                    hi=lambda
+                else
+                    d=-expm1_small(-lambda)
+                    r=exp(-lambda)/d
+                    val=val+log_one_minus_exp_neg(lambda)
+                    gi=lambda*r
+                    hi=gi*(lambda/d-1.0_dp)
+                end if
+                s=s+gi*z(i,:)
+                do j=1,q
+                    curv(:,j)=curv(:,j)+hi*z(i,j)*z(i,:)
+                end do
+            end do
+            valid=ieee_is_finite(val).and.all(ieee_is_finite(s)).and.all(ieee_is_finite(curv))
+        end subroutine evaluate_gate
+        subroutine evaluate(b,val,s,curv,valid)
+            real(dp), intent(in) :: b(:)
+            real(dp), intent(out) :: val
+            real(dp), intent(out) :: s(:)
+            real(dp), intent(out) :: curv(:,:)
+            logical, intent(out) :: valid
+            real(dp), allocatable :: g(:),hess(:,:)
+            real(dp) :: ev(m),vec(m,m),shift,scale,pen
+            integer :: j,istat
+            call hurdle_loglike_score(y,x,z,off,fit%model,fit%pzero,b,val,g,valid,information=hess)
+            if (.not.valid) return
+            s=g
+            curv=hess
+            do j=1,m
+                if (.not.extra(j)) cycle
+                pen=a(j)*exp(b(j))
+                val=val-pen
+                s(j)=s(j)-pen
+                curv(j,j)=curv(j,j)+pen
+            end do
+            valid=ieee_is_finite(val).and.all(ieee_is_finite(s)).and.all(ieee_is_finite(curv))
+            if (.not.valid) return
+            ! NB likelihood need not be convex in the working coordinates.
+            ! Use a positive-definite quadratic model, keeping the actual
+            ! penalized likelihood and score for line search and KKT checks.
+            if (any(extra)) then
+                call symmetric_eigen_jacobi(curv,ev,vec,istat)
+                scale=max(1.0_dp,maxval(abs(curv)))
+                if (istat==linalg_status_success) then
+                    shift=max(0.0_dp,1.0e-6_dp*scale-minval(ev))
+                    do j=1,m
+                        curv(j,j)=curv(j,j)+shift
+                    end do
+                else
+                    scale=max(scale,maxval(sum(abs(curv),dim=1)))
+                    curv=0.0_dp
+                    do j=1,m
+                        curv(j,j)=scale
+                    end do
+                end if
+            end if
+        end subroutine evaluate
+    end subroutine fit_hurdle_l1
     function positive_design(x,y) result(pos)
         !! Extract rows used by the zero-truncated count likelihood.
         real(dp), intent(in) :: x(:,:)  !! full count design
@@ -1178,11 +1549,41 @@ contains
         type(hurdle_results) :: pert
         real(dp), allocatable :: jc(:,:,:),jg(:,:,:)
         real(dp) :: h,pj
-        integer :: n,k,q,m,j
+        integer :: n,k,q,m,j,s,a,b
         eff=hurdle_marginal_point(self,new_exog,new_exog_zero,offset,exposure)
         n=size(eff%mean)
         k=size(eff%ame_count)
         q=size(eff%ame_gate)
+        ! The reduced-Hessian covariance does not provide selection-adjusted
+        ! delta-method inference. Never multiply trimmed NaN covariance
+        ! entries and mistake the result for a zero standard error.
+        select type (self)
+        class is (hurdle_regularized_results)
+            if (present(joint_count_columns).neqv.present(joint_gate_columns)) &
+                error stop 'joint marginal effects: both column maps are required'
+            if (present(joint_count_columns)) then
+                s=size(joint_count_columns)
+                if (s<1.or.size(joint_gate_columns)/=s) &
+                    error stop 'joint marginal effects: nonempty equal-size maps required'
+                if (any(joint_count_columns<1).or.any(joint_count_columns>k).or. &
+                    any(joint_gate_columns<1).or.any(joint_gate_columns>q)) &
+                    error stop 'joint marginal effects: column index outside design'
+                do a=1,s
+                    do b=a+1,s
+                        if (joint_count_columns(a)==joint_count_columns(b).or. &
+                            joint_gate_columns(a)==joint_gate_columns(b)) &
+                            error stop 'joint marginal effects: repeated mapping column'
+                    end do
+                end do
+                eff%joint_count_columns=joint_count_columns
+                eff%joint_gate_columns=joint_gate_columns
+                eff%dmean_dx_joint_count=eff%dmean_dx_count(:,joint_count_columns)
+                eff%dmean_dx_joint_gate=eff%dmean_dx_gate(:,joint_gate_columns)
+                eff%dmean_dx_joint=eff%dmean_dx_joint_count+eff%dmean_dx_joint_gate
+                eff%ame_joint=sum(eff%dmean_dx_joint,dim=1)/real(n,dp)
+            end if
+            return
+        end select
         m=size(self%params)
         allocate(jc(n,k,m),jg(n,q,m))
         do j=1,m
@@ -1741,6 +2142,11 @@ contains
             test%message='Joint Wald test requires a successful hurdle fit'
             return
         end if
+        select type (self)
+        class is (hurdle_regularized_results)
+            test%message='Ordinary joint Wald inference is unavailable for L1 hurdle fits'
+            return
+        end select
         test=count_joint_wald_test(self%params,self%cov_params,restriction,target,self%df_inference)
     end function hurdle_joint_wald_test
 

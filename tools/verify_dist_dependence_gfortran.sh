@@ -6,8 +6,12 @@ work="$(mktemp -d "${TMPDIR:-/tmp}/sm-distance-dependence-XXXXXXXX")"
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 flags=(-std=f2008 -O2 -fcheck=all -fbacktrace -Wall -Wextra -Werror=implicit-interface -J. -I.)
+for mod in kinds linalg; do
+    gfortran "${flags[@]}" -w -c "$root/src/vendor/scifort/$mod.f90" -o "$mod.o"
+done
+gfortran "${flags[@]}" -c "$root/src/martingale_difference.f90" -o statsmodels_martingale_difference.o
 gfortran "${flags[@]}" -c "$root/src/dist_dependence.f90" -o statsmodels_dist_dependence.o
-gfortran "${flags[@]}" "$root/test/test_dist_dependence.f90" statsmodels_dist_dependence.o -o test_dist_dependence
+gfortran "${flags[@]}" "$root/test/test_dist_dependence.f90" statsmodels_dist_dependence.o statsmodels_martingale_difference.o kinds.o linalg.o -o test_dist_dependence
 (cd "$root" && "$work/test_dist_dependence")
 
 # A lightweight umbrella validates an actual public API example independently
@@ -26,7 +30,7 @@ end module statsmodels
 F90
 gfortran "${flags[@]}" -c statsmodels.f90 -o statsmodels.o
 gfortran "${flags[@]}" "$root/example/distance_dependence.f90" \
-    statsmodels.o statsmodels_dist_dependence.o -o example_distance_dependence
+    statsmodels.o statsmodels_dist_dependence.o statsmodels_martingale_difference.o kinds.o linalg.o -o example_distance_dependence
 "$work/example_distance_dependence"
 grep -q 'use statsmodels_dist_dependence, only' "$root/src/statsmodels.f90"
 grep -q 'public :: distance_statistics, distance_covariance' "$root/src/statsmodels.f90"

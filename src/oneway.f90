@@ -3,7 +3,7 @@
 ! Independent implementation of statistical algorithms in
 ! statsmodels.stats.oneway (reference: Python statsmodels 0.14.6).
 module statsmodels_oneway
-    use, intrinsic :: iso_fortran_env, only : real64
+    use, intrinsic :: iso_fortran_env, only : real64, int64
     use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
     use statsmodels_power, only : f_distribution_sf, noncentral_f_cdf, noncentral_f_ppf
     implicit none
@@ -40,11 +40,286 @@ module statsmodels_oneway
         logical :: reject=.false.
     end type oneway_equivalence_results
 
+    type, public :: oneway_effectsize_ci_results
+        integer :: status=1
+        real(dp) :: ci_nc(2), f2(2), eta2(2), ci_omega2(2), ci_f(2), ci_eta(2), ci_f_corrected(2)
+    end type oneway_effectsize_ci_results
+
+    type, public :: oneway_effectsize_results
+        integer :: status=1
+        real(dp) :: f2, eta2
+    end type oneway_effectsize_results
+
+    type, public :: oneway_power_simulation_results
+        integer :: status=1, failed_draw=0
+        character(len=20), allocatable :: methods(:)
+        real(dp), allocatable :: pvalue(:,:), f_stat(:,:), other(:,:), power(:), mcse(:)
+        logical, allocatable :: reject(:,:)
+    end type oneway_power_simulation_results
+
+    public :: confint_noncentrality, confint_effectsize_oneway, convert_effectsize_fsqu
+    public :: f2_to_wellek, fstat_to_wellek, wellek_to_f2, simulate_power_equivalence_oneway
+
     public :: anova_generic, anova_oneway, anova_oneway_matrix
     public :: effectsize_oneway, equivalence_oneway, equivalence_oneway_generic
     public :: power_equivalence_oneway, test_scale_oneway, equivalence_scale_oneway
 
 contains
+
+    function confint_noncentrality(f_stat, df, alpha, status) result(ci)
+        !! Invert noncentral-F CDF in the nonnegative noncentrality parameter.
+        real(dp), intent(in) :: f_stat
+        real(dp), intent(in) :: df(2)
+        real(dp), intent(in), optional :: alpha
+        integer, intent(out), optional :: status
+        real(dp) :: ci(2), level, p0, target, lo, hi, mid, prob
+        real(dp), parameter :: max_nc=1.0e6_dp
+        integer :: k, j
+        ci=ieee_value(0.0_dp,ieee_quiet_nan)
+        if (present(status)) status=1
+        level=0.05_dp
+        if (present(alpha)) level=alpha
+        if (.not.ieee_is_finite(f_stat) .or. .not.all(ieee_is_finite(df)) .or. &
+            .not.ieee_is_finite(level)) return
+        if (f_stat<0.0_dp .or. any(df<=0.0_dp) .or. level<1.0e-8_dp .or. level>=1.0_dp) return
+        if (f_stat>1.0e100_dp .or. any(df>1.0e7_dp)) return
+        p0=noncentral_f_cdf(f_stat,df(1),df(2),0.0_dp)
+        if (.not.ieee_is_finite(p0)) return
+        do k=1,2
+            target=level/2.0_dp
+            if (k==1) target=1.0_dp-target
+            if (p0<=target) then
+                ci(k)=0.0_dp
+                cycle
+            end if
+            lo=0.0_dp
+            hi=1.0_dp
+            do
+                prob=noncentral_f_cdf(f_stat,df(1),df(2),hi)
+                if (.not.ieee_is_finite(prob)) exit
+                if (prob<=target) exit
+                if (hi>=max_nc) exit
+                hi=min(max_nc,2.0_dp*hi)
+            end do
+            if (.not.ieee_is_finite(prob) .or. prob>target) then
+                ci=ieee_value(0.0_dp,ieee_quiet_nan)
+                if (present(status)) status=2
+                return
+            end if
+            do j=1,100
+                mid=lo+0.5_dp*(hi-lo)
+                prob=noncentral_f_cdf(f_stat,df(1),df(2),mid)
+                if (.not.ieee_is_finite(prob)) then
+                    ci=ieee_value(0.0_dp,ieee_quiet_nan)
+                    if (present(status)) status=2
+                    return
+                end if
+                if (prob>target) then
+                    lo=mid
+                else
+                    hi=mid
+                end if
+                if (hi-lo<=8.0_dp*epsilon(1.0_dp)*max(1.0_dp,hi)) exit
+            end do
+            ci(k)=lo+0.5_dp*(hi-lo)
+        end do
+        if (present(status)) status=0
+    end function confint_noncentrality
+
+    function confint_effectsize_oneway(f_stat, df, alpha, nobs) result(res)
+        real(dp), intent(in) :: f_stat
+        real(dp), intent(in) :: df(2)
+        real(dp), intent(in), optional :: alpha
+        real(dp), intent(in), optional :: nobs
+        type(oneway_effectsize_ci_results) :: res
+        real(dp) :: nt, nan
+        nan=ieee_value(0.0_dp,ieee_quiet_nan)
+        res%ci_nc=nan; res%f2=nan; res%eta2=nan; res%ci_omega2=nan
+        res%ci_f=nan; res%ci_eta=nan; res%ci_f_corrected=nan
+        nt=sum(df)+1.0_dp
+        if (present(nobs)) nt=nobs
+        if (.not.ieee_is_finite(nt) .or. nt<=0.0_dp) return
+        res%ci_nc=confint_noncentrality(f_stat,df,alpha,res%status)
+        if (res%status/=0) return
+        res%f2=res%ci_nc/nt
+        res%eta2=res%f2/(1.0_dp+res%f2)
+        res%ci_omega2=(res%f2-df(1)/df(2))/(res%f2+1.0_dp+1.0_dp/df(2))
+        res%ci_f=sqrt(res%f2)
+        res%ci_eta=sqrt(res%eta2)
+        res%ci_f_corrected=sqrt(res%f2*(df(1)+1.0_dp)/df(1))
+        if (.not.all(ieee_is_finite(res%ci_f_corrected))) res%status=2
+    end function confint_effectsize_oneway
+
+    pure elemental function convert_effectsize_fsqu(f2, eta2) result(res)
+        real(dp), intent(in), optional :: f2
+        real(dp), intent(in), optional :: eta2
+        type(oneway_effectsize_results) :: res
+        res%f2=ieee_value(0.0_dp,ieee_quiet_nan)
+        res%eta2=res%f2
+        if (present(f2) .eqv. present(eta2)) return
+        if (present(f2)) then
+            if (.not.ieee_is_finite(f2) .or. f2<0.0_dp) return
+            res%f2=f2
+            res%eta2=f2/(1.0_dp+f2)
+        else
+            if (.not.ieee_is_finite(eta2) .or. eta2<0.0_dp .or. eta2>=1.0_dp) return
+            res%eta2=eta2
+            res%f2=eta2/(1.0_dp-eta2)
+        end if
+        res%status=0
+    end function convert_effectsize_fsqu
+
+    pure elemental real(dp) function f2_to_wellek(f2, n_groups) result(eps)
+        real(dp), intent(in) :: f2
+        integer, intent(in) :: n_groups
+        eps=ieee_value(0.0_dp,ieee_quiet_nan)
+        if (.not.ieee_is_finite(f2) .or. f2<0.0_dp .or. n_groups<2) return
+        eps=sqrt(f2)*sqrt(real(n_groups,dp))
+    end function f2_to_wellek
+
+    pure elemental real(dp) function fstat_to_wellek(f_stat, n_groups, nobs_mean) result(eps2)
+        real(dp), intent(in) :: f_stat
+        integer, intent(in) :: n_groups
+        real(dp), intent(in) :: nobs_mean
+        eps2=ieee_value(0.0_dp,ieee_quiet_nan)
+        if (.not.ieee_is_finite(f_stat) .or. .not.ieee_is_finite(nobs_mean)) return
+        if (f_stat<0.0_dp .or. nobs_mean<=0.0_dp .or. n_groups<2) return
+        eps2=(f_stat/nobs_mean)*real(n_groups-1,dp)
+    end function fstat_to_wellek
+
+    pure elemental real(dp) function wellek_to_f2(eps, n_groups) result(f2)
+        real(dp), intent(in) :: eps
+        integer, intent(in) :: n_groups
+        f2=ieee_value(0.0_dp,ieee_quiet_nan)
+        if (.not.ieee_is_finite(eps) .or. eps<0.0_dp .or. n_groups<2) return
+        f2=(eps/sqrt(real(n_groups,dp)))**2
+    end function wellek_to_f2
+
+    function simulate_power_equivalence_oneway(means,nobs,equiv_margin,vars,k_mc,trim_frac, &
+                                               options_var,margin_type,seed,alpha) result(res)
+        !! Normal Monte Carlo samples, shared across requested ANOVA variants.
+        real(dp), intent(in) :: means(:)
+        integer, intent(in) :: nobs(:)
+        real(dp), intent(in) :: equiv_margin
+        real(dp), intent(in), optional :: vars(:)
+        integer, intent(in), optional :: k_mc
+        real(dp), intent(in), optional :: trim_frac
+        character(len=*), intent(in), optional :: options_var(:)
+        character(len=*), intent(in), optional :: margin_type
+        integer, intent(in), optional :: seed
+        real(dp), intent(in), optional :: alpha
+        type(oneway_power_simulation_results) :: res
+        type(oneway_anova_results) :: a, summary
+        type(oneway_equivalence_results) :: e
+        integer :: k, b, m, n, i, j, h, pos, initial_seed, nmethods
+        integer(int64) :: state, total
+        integer, allocatable :: groups(:)
+        real(dp), allocatable :: sig(:), y(:), group_n(:)
+        real(dp) :: tr, lev, u, v, radius, z1, z2, nc
+        logical :: spare
+        character(len=20) :: margin
+        k=size(means)
+        if (k<2 .or. k>256 .or. size(nobs)/=k .or. any(nobs<2)) return
+        if (.not.all(ieee_is_finite(means)) .or. .not.ieee_is_finite(equiv_margin)) return
+        if (equiv_margin<0.0_dp .or. maxval(abs(means))>1.0e100_dp) return
+        b=1000; tr=0.0_dp; lev=0.05_dp; initial_seed=12345; margin='f2'
+        if (present(k_mc)) b=k_mc
+        if (present(trim_frac)) tr=trim_frac
+        if (present(alpha)) lev=alpha
+        if (present(seed)) initial_seed=seed
+        if (present(margin_type)) margin=margin_type
+        if (.not.ieee_is_finite(tr) .or. .not.ieee_is_finite(lev)) return
+        if (b<1 .or. b>100000 .or. tr<0.0_dp .or. tr>=0.5_dp .or. lev<1.0e-8_dp .or. lev>=1.0_dp) return
+        if (initial_seed<1 .or. int(initial_seed,int64)>=2147483647_int64) return
+        if (any(nobs-2*int(tr*real(nobs,dp))<2)) return
+        total=sum(int(nobs,int64))
+        if (total>1000000_int64 .or. total*int(b,int64)>100000000_int64) return
+        n=int(total)
+        select case(margin)
+        case('f2','fsqu','fsquared')
+            nc=real(n,dp)*equiv_margin
+        case('wellek')
+            if (equiv_margin>1.0e6_dp) return
+            nc=real(n,dp)/real(k,dp)*equiv_margin**2
+        case default
+            return
+        end select
+        if (nc>1.0e6_dp .or. .not.ieee_is_finite(nc)) return
+        allocate(sig(k),group_n(k),y(n),groups(n))
+        sig=1.0_dp; group_n=real(nobs,dp)
+        if (present(vars)) then
+            if (size(vars)/=k) return
+            if (.not.all(ieee_is_finite(vars)) .or. any(vars<=0.0_dp) .or. any(vars>1.0e200_dp)) return
+            sig=sqrt(vars)
+        end if
+        if (present(options_var)) then
+            if (size(options_var)<1 .or. size(options_var)>3) return
+            res%methods=options_var
+        else
+            res%methods=[character(len=20)::'unequal','equal','bf']
+        end if
+        nmethods=size(res%methods)
+        do m=1,nmethods
+            if (res%methods(m)/='unequal' .and. res%methods(m)/='equal' .and. res%methods(m)/='bf') return
+        end do
+        allocate(res%pvalue(b,nmethods),res%f_stat(b,nmethods),res%reject(b,nmethods), &
+                 res%other(b,3*nmethods),res%power(nmethods),res%mcse(nmethods))
+        pos=0
+        do i=1,k
+            groups(pos+1:pos+nobs(i))=i
+            pos=pos+nobs(i)
+        end do
+        state=int(initial_seed,int64); spare=.false.; z2=0.0_dp
+        do j=1,b
+            pos=0
+            do i=1,k
+                do h=1,nobs(i)
+                    if (spare) then
+                        z1=z2
+                    else
+                        state=mod(16807_int64*state,2147483647_int64)
+                        u=real(state,dp)/2147483647.0_dp
+                        state=mod(16807_int64*state,2147483647_int64)
+                        v=real(state,dp)/2147483647.0_dp
+                        radius=sqrt(-2.0_dp*log(u))
+                        z1=radius*cos(2.0_dp*acos(-1.0_dp)*v)
+                        z2=radius*sin(2.0_dp*acos(-1.0_dp)*v)
+                    end if
+                    spare=.not.spare
+                    pos=pos+1
+                    y(pos)=means(i)+sig(i)*z1
+                end do
+            end do
+            summary=anova_oneway(y,groups,'equal',trim_frac=tr)
+            if (summary%status/=0) then
+                res%status=2; res%failed_draw=j
+                return
+            end if
+            do m=1,nmethods
+                a=anova_generic(summary%means,summary%variances,summary%nobs,res%methods(m))
+                if (a%status/=0) then
+                    res%status=2; res%failed_draw=j
+                    return
+                end if
+                ! Match upstream simulation: original nobs for the margin, even when trimmed.
+                e=equivalence_oneway_generic(a%statistic,k,group_n,equiv_margin,a%df_num,a%df_denom,lev,margin)
+                if (e%status/=0) then
+                    res%status=2; res%failed_draw=j
+                    return
+                end if
+                res%pvalue(j,m)=e%pvalue
+                res%f_stat(j,m)=fstat_to_wellek(a%statistic,k,real(n,dp)/real(k,dp))
+                res%reject(j,m)=e%reject
+                res%other(j,3*m-2:3*m)=[e%critical_f,e%critical_effectsize,e%power_zero]
+            end do
+        end do
+        do m=1,nmethods
+            res%power(m)=real(count(res%reject(:,m)),dp)/real(b,dp)
+            res%mcse(m)=sqrt(res%power(m)*(1.0_dp-res%power(m))/real(b,dp))
+        end do
+        res%status=0
+    end function simulate_power_equivalence_oneway
+
 
     pure function anova_generic(means,variances,nobs,use_var,welch_correction) result(res)
         !! Analyze k independent means using their summary statistics.

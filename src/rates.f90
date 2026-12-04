@@ -38,7 +38,7 @@ module statsmodels_rates
     public :: test_poisson, confint_poisson
     public :: confint_quantile_poisson, tolerance_int_poisson
     public :: test_poisson_2indep, confint_poisson_2indep, tost_poisson_2indep
-    public :: etest_poisson_2indep
+    public :: etest_poisson_2indep, nonequivalence_poisson_2indep
 
 contains
 
@@ -398,13 +398,14 @@ contains
         res%status=0; res%message='OK'
     end function
 
-    function confint_poisson(count,exposure,method,alpha) result(res)
+    function confint_poisson(count,exposure,method,alpha,alternative) result(res)
         integer, intent(in) :: count           !! Observed event count, >=0
         real(dp), intent(in) :: exposure       !! Total exposure, >0
         character(len=*), intent(in), optional :: method !! exact-c/score/wald/jeffreys/midp-c/etc.
         real(dp), intent(in), optional :: alpha !! Noncoverage probability in (0,1)
+        character(len=*), intent(in), optional :: alternative !! larger: upper bound; smaller: lower bound
         type(poisson_rate_interval_result) :: res
-        character(len=32) :: m
+        character(len=32) :: m,alt
         real(dp) :: aa,z,center,half,c,rate,lo,hi,mid,p
         integer :: k
         if (.not.valid_count_exposure(count,exposure)) then
@@ -415,7 +416,15 @@ contains
         if (.not.ieee_is_finite(aa) .or. aa<=0.0_dp .or. aa>=1.0_dp) then
             res%message='Alpha must lie between zero and one'; return
         end if
-        z=normal_isf(aa/2.0_dp)
+        alt='two-sided'; if (present(alternative)) alt=alternative
+        if (.not.valid_alternative(alt)) then
+            res%message='Unknown alternative'; return
+        end if
+        if (alt=='two-sided') aa=0.5_dp*aa
+        if (aa<=0.0_dp) then
+            res%message='Alpha is below representable tail probability'; return
+        end if
+        z=normal_isf(aa)
         c=real(count,dp)
         rate=c/exposure
         select case(trim(m))
@@ -432,11 +441,11 @@ contains
             res%lower=rate-half; res%upper=rate+half
         case('exact-c','gamma')
             res%lower=0.0_dp
-            if (count>0) res%lower=gamma_quantile(aa/2.0_dp,c)/exposure
-            res%upper=gamma_quantile(aa/2.0_dp,c+1.0_dp,upper_tail=.true.)/exposure
+            if (count>0) res%lower=gamma_quantile(aa,c)/exposure
+            res%upper=gamma_quantile(aa,c+1.0_dp,upper_tail=.true.)/exposure
         case('jeffreys','jeff')
-            res%lower=gamma_quantile(aa/2.0_dp,c+0.5_dp)/exposure
-            res%upper=gamma_quantile(aa/2.0_dp,c+0.5_dp,upper_tail=.true.)/exposure
+            res%lower=gamma_quantile(aa,c+0.5_dp)/exposure
+            res%upper=gamma_quantile(aa,c+0.5_dp,upper_tail=.true.)/exposure
         case('sqrt')
             center=rate+z*z/(4.0_dp*exposure)
             half=z*sqrt(rate/exposure)
@@ -468,13 +477,13 @@ contains
                 lo=0.0_dp
                 hi=max(1.0_dp,c)
                 do k=1,75
-                    if (poisson_sf_ge(count,hi)-0.5_dp*poisson_pmf(count,hi)>=aa/2.0_dp) exit
+                    if (poisson_sf_ge(count,hi)-0.5_dp*poisson_pmf(count,hi)>=aa) exit
                     hi=hi*2.0_dp
                 end do
                 do k=1,100
                     mid=0.5_dp*(lo+hi)
                     p=poisson_sf_ge(count,mid)-0.5_dp*poisson_pmf(count,mid)
-                    if (p<aa/2.0_dp) then
+                    if (p<aa) then
                         lo=mid
                     else
                         hi=mid
@@ -482,27 +491,37 @@ contains
                 end do
                 res%lower=0.5_dp*(lo+hi)/exposure
             end if
-            lo=0.0_dp
-            hi=max(1.0_dp,c+1.0_dp)
-            do k=1,75
-                if (poisson_cdf(count,hi)-0.5_dp*poisson_pmf(count,hi)<=aa/2.0_dp) exit
-                hi=hi*2.0_dp
-            end do
-            do k=1,100
-                mid=0.5_dp*(lo+hi)
-                p=poisson_cdf(count,mid)-0.5_dp*poisson_pmf(count,mid)
-                if (p>aa/2.0_dp) then
-                    lo=mid
-                else
-                    hi=mid
-                end if
-            end do
-            res%upper=0.5_dp*(lo+hi)/exposure
+            if (count==0) then
+                res%upper=max(0.0_dp,-log(aa)-log(2.0_dp))/exposure
+            else
+                lo=0.0_dp
+                hi=max(1.0_dp,c+1.0_dp)
+                do k=1,75
+                    if (poisson_cdf(count,hi)-0.5_dp*poisson_pmf(count,hi)<=aa) exit
+                    hi=hi*2.0_dp
+                end do
+                do k=1,100
+                    mid=0.5_dp*(lo+hi)
+                    p=poisson_cdf(count,mid)-0.5_dp*poisson_pmf(count,mid)
+                    if (p>aa) then
+                        lo=mid
+                    else
+                        hi=mid
+                    end if
+                end do
+                res%upper=0.5_dp*(lo+hi)/exposure
+            end if
         case default
             res%message='Unknown one-sample confidence interval method'; return
         end select
         res%lower=max(0.0_dp,res%lower)
-        if (.not.ieee_is_finite(res%lower) .or. .not.ieee_is_finite(res%upper)) then
+        if (alt=='larger') then
+            res%lower=0.0_dp
+            res%upper=max(0.0_dp,res%upper)
+        end if
+        if (alt=='smaller') res%upper=ieee_value(0.0_dp,ieee_positive_inf)
+        if (.not.ieee_is_finite(res%lower) .or. &
+            (alt/='smaller' .and. .not.ieee_is_finite(res%upper))) then
             res%message='Nonfinite confidence interval'; return
         end if
         res%status=0; res%message='OK'
@@ -619,7 +638,6 @@ contains
             if (aa>=0.5_dp) then
                 res%message='One-sided alpha must be less than 0.5'; return
             end if
-            aa=2.0_dp*aa
         end if
         newexp=1.0_dp; if (present(exposure_new)) newexp=exposure_new
         if (.not.ieee_is_finite(newexp)) then
@@ -633,7 +651,7 @@ contains
         end if
         m='exact-c'; if (present(method)) m=method
         ! Work in units of the original total count to avoid rate overflow/underflow.
-        rate_ci=confint_poisson(count,1.0_dp,m,aa)
+        rate_ci=confint_poisson(count,1.0_dp,m,aa,alternative=alt)
         if (rate_ci%status/=0) then
             res%message=rate_ci%message; return
         end if
@@ -1044,7 +1062,15 @@ contains
         else
             if (method=='score') then
                 dt=(y1+y2)/(e1+e2)-value
-                r2cm=0.5_dp*(dt+sqrt(dt**2+4.0_dp*value*y2/(e1+e2)))
+                ! Use a sum of nonnegative terms for either sign of the null
+                ! difference. The original expression may cancel at a zero
+                ! grid count and yield a negative discriminant under FMA.
+                if (value<0.0_dp) then
+                    r2cm=0.5_dp*(dt+sqrt(((y1+y2)/(e1+e2)+value)**2 &
+                        -4.0_dp*value*y1/(e1+e2)))
+                else
+                    r2cm=0.5_dp*(dt+sqrt(dt**2+4.0_dp*value*y2/(e1+e2)))
+                end if
                 r1cm=r2cm+value
                 variance=max(0.0_dp,r1cm/e1+r2cm/e2)
             else
@@ -1175,4 +1201,36 @@ contains
         res%rate1=tl%rate1; res%rate2=tl%rate2
         res%status=0; res%message='OK'
     end function
+    function nonequivalence_poisson_2indep(count1,exposure1,count2,exposure2,low,upp,method,compare) result(res)
+        !! Minimum-effect test, statsmodels.stats.rates (0.14.6).
+        integer, intent(in) :: count1
+        real(dp), intent(in) :: exposure1
+        integer, intent(in) :: count2
+        real(dp), intent(in) :: exposure2
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        character(len=*), intent(in), optional :: method
+        character(len=*), intent(in), optional :: compare
+        type(poisson_rate_test_result) :: res, tl, tu
+        if (.not.ieee_is_finite(low) .or. .not.ieee_is_finite(upp) .or. low>upp) then
+            res%message='Minimum-effect margins must be finite and ordered'; return
+        end if
+        tl=test_poisson_2indep(count1,exposure1,count2,exposure2,low,method,compare,'smaller')
+        tu=test_poisson_2indep(count1,exposure1,count2,exposure2,upp,method,compare,'larger')
+        if (tl%status/=0) then
+            res%message=tl%message; return
+        end if
+        if (tu%status/=0) then
+            res%message=tu%message; return
+        end if
+        res%pvalue_lower=tl%pvalue; res%pvalue_upper=tu%pvalue
+        res%statistic_lower=tl%statistic; res%statistic_upper=tu%statistic
+        ! Match upstream's raw equal-tail p-value and statistic selection.
+        ! Discrete tests can return a raw p-value greater than one.
+        res%pvalue=2.0_dp*min(tl%pvalue,tu%pvalue)
+        res%statistic=tl%statistic
+        if (tl%pvalue<tu%pvalue) res%statistic=tu%statistic
+        res%rate1=tl%rate1; res%rate2=tl%rate2
+        res%status=0; res%message='OK'
+    end function nonequivalence_poisson_2indep
 end module statsmodels_rates

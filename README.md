@@ -1,11 +1,728 @@
 # fstatsmodels
 
+## Translation scope and supplementary extensions
+
+This project primarily translates numerical algorithms from Python statsmodels.
+It also contains independent statistical extensions, explicitly labeled below
+and catalogued in [implemented extensions](docs/IMPLEMENTED_EXTENSIONS.md).
+Mixed releases may contain both translated algorithms and additional features.
+Extensions do not count toward upstream coverage. See
+[proposed extensions](docs/PROPOSED_EXTENSIONS.md) for deferred algorithms and
+[upstream translation gaps](docs/UPSTREAM_TRANSLATION_GAPS.md) for the current
+priority. The numerical baseline for the existing port is statsmodels 0.14.6,
+with selected newer upstream methods translated as documented.
+
+**New in v0.420.0 (additional GEE links):**
+`gee_fit` and `gee_weighted_fit` support Gaussian log and inverse links
+and binomial probit and complementary log-log links for independence and
+exchangeable working correlation. Optional `start_params` accepts original
+coefficient coordinates. Robust/naive/bias-reduced covariance, prediction,
+unweighted QIC and score tests, and equality-constrained fits are supported.
+Mixed-sign inverse fits require a feasible supplied start. Existing defaults
+are unchanged. See [continuation notes](docs/CONTINUATION_0.420.0.md).
+
+**New in v0.419.0 (irregular-time AR(1) GEE):**
+`gee_ar1_fit(..., time=time)` now estimates nonnegative AR(1) association
+using the nongrid pairwise weighted nonlinear least-squares algorithm for all
+seven standard families. By default the working correlation uses actual time
+distances; `statsmodels_compat=.true.` reproduces the row-index covariance
+convention of statsmodels 0.14.6. Grid estimation without `time` is unchanged.
+Robust, naive and bias-reduced covariance, unweighted score tests and QIC,
+precision-weight fits, and constrained fits (`ar1_time=time`) are supported.
+See [continuation notes](docs/CONTINUATION_0.419.0.md).
+
+**New in v0.418.0 (extended unstructured GEE):**
+`gee_unstructured_fit` now supports Gamma, inverse Gaussian, fixed-alpha NB2
+and compound-Poisson Tweedie log-link models, including incomplete schedules
+and nonconsecutive integer occasion labels. All seven standard families now
+support all six ordinary GEE working correlations at their translated links.
+Robust/naive/bias-reduced covariance, prediction, unweighted QIC and score tests,
+and linear constraints are supported. See
+[continuation notes](docs/CONTINUATION_0.418.0.md).
+
+**New in v0.417.0 (extended stationary GEE):**
+`gee_stationary_fit` now supports Gamma, inverse Gaussian, fixed-alpha NB2 and
+compound-Poisson Tweedie log-link models in both grid and integer-time-distance
+modes. All seven families support the existing lag-correlation estimator,
+robust/naive/bias-reduced covariance, prediction, unweighted QIC and score tests,
+and linear constraints. See [continuation notes](docs/CONTINUATION_0.417.0.md).
+
+**New in v0.416.0 (extended nested GEE):**
+`gee_nested_fit` now supports Gamma, inverse Gaussian, fixed-alpha NB2 and
+compound-Poisson Tweedie log-link models. All seven standard families support
+nested working correlation, robust/naive/bias-reduced covariance, prediction,
+unweighted QIC and score tests, and linear constraints. The existing nested
+precision-weight convention and residual-variance floor are retained. See
+[continuation notes](docs/CONTINUATION_0.416.0.md).
+
+**New in v0.415.0 (extended autoregressive GEE):**
+`gee_ar1_fit` now supports Gamma, inverse Gaussian, fixed-alpha negative
+binomial and compound-Poisson Tweedie log-link models. All seven families
+support grid AR(1), robust/naive/bias-reduced covariance, prediction, unweighted
+QIC and score tests, and linear constraints. The existing precision-weight
+convention is retained; `alpha` and `var_power` are optional. See
+[continuation notes](docs/CONTINUATION_0.415.0.md).
+
+**New in v0.414.0 (negative binomial and Tweedie GEE):**
+The ordinary GEE fitters now cover all seven standard GLM families at their
+translated links. Use `family="negative_binomial", alpha=0.5_dp` for fixed-alpha
+NB2, or `family="tweedie", var_power=1.5_dp` for compound-Poisson Tweedie GEE.
+Both use log links and independence/exchangeable correlation, with robust,
+naive and bias-reduced covariance, offsets, prediction, unweighted score tests,
+linear constraints and QIC. NB2 uses unit dispersion; Tweedie estimates Pearson
+dispersion. Existing weighted GEE conventions are supported. See
+[continuation notes](docs/CONTINUATION_0.414.0.md).
+
+**New in v0.413.0 (Gamma and inverse Gaussian GEE):**
+The ordinary GEE fitters accept `family="gamma"` and `family="inverse_gaussian"`
+with log links, independence or exchangeable correlation, Pearson dispersion,
+robust/naive/bias-reduced covariance, offsets and prediction. The new families
+also support unweighted score tests, linear-constrained fits and QIC; existing
+weighted estimating-equation options are extended to both families. See
+[continuation notes](docs/CONTINUATION_0.413.0.md).
+
+**New in v0.412.0 (GLM covariance scaling and panel covariance for selected refits):**
+All seven ordinary families and generalized constrained GLMs accept the
+upstream robust `scaling_factor` multiplier. Regularized selected-model
+refits also accept panel HAC, Driscoll–Kraay covariance and scaling factors,
+without changing the penalty solution. The refit integration is a convenience
+extension. See [continuation notes](docs/CONTINUATION_0.412.0.md).
+
+**New in v0.411.0 (panel HAC and Driscoll–Kraay GLM covariance):**
+All seven ordinary GLM families and generalized constrained fits support
+`cov_type="hac-panel"` and `cov_type="hac-groupsum"`, using the shared
+score-based sandwich kernels, Bartlett or uniform weights, three small-sample
+correction conventions, and independent reference degrees of freedom. See
+[continuation notes](docs/CONTINUATION_0.411.0.md).
+
+**New in v0.410.0 (constrained GLM prediction aggregation):**
+Generalized constrained results expose `get_prediction_statistic` for the
+conditional mean, linear predictor and unscaled variance, with individual,
+average and weighted-average delta-method inference. Jacobians are in free
+coefficient coordinates. Fully fixed models have zero parameter uncertainty.
+The existing `get_prediction` interface is unchanged. See
+[continuation notes](docs/CONTINUATION_0.410.0.md).
+
+**New in v0.409.0 (Student-t selected-model GLM refit inference):**
+All seven regularized GLM families accept `use_t` and `df_correction`
+with `refit=.true.`. Coefficient tests, confidence intervals, linear
+contrasts, joint F tests, term tests and prediction inference inherit the
+selected model's reference degrees of freedom. The penalty and covariance
+are unchanged. This combines already translated upstream inference with
+selected-model refitting (a convenience extension, not a new distinct
+upstream algorithm). See [continuation notes](docs/CONTINUATION_0.409.0.md).
+
+**New in v0.408.0 (GLM term-wise Wald inference):**
+`wald_test_terms` builds named joint tests of explicit groups of coefficients,
+with singleton skipping, substring combinations, extra constraints and
+fitted F/chi-square reference distributions. See
+[continuation notes](docs/CONTINUATION_0.408.0.md).
+
+**New in v0.407.0 (GLM linear contrast inference):**
+All seven ordinary GLM families and generalized constrained fits support
+`t_test`, `wald_test` and `f_test` methods, including nonzero null targets,
+redundant restrictions, fractional and cluster-adjusted reference df, and
+contrast confidence intervals. See
+[continuation notes](docs/CONTINUATION_0.407.0.md).
+
+**New in v0.406.0 (GLM Student-t inference):**
+All seven ordinary GLM families and generalized constrained fits accept
+`use_t` and `df_correction`. `conf_int` returns coefficient intervals;
+`get_prediction` supports upstream prediction reference distributions and
+an explicit consistent Student-t option. See
+[continuation notes](docs/CONTINUATION_0.406.0.md).
+
+**New in v0.405.0 (ordinary GLM prediction inference):**
+All seven ordinary GLM families expose `get_prediction`, with linear,
+conditional-mean and unscaled-variance predictions, analytic delta-method
+standard errors and confidence intervals, and weighted or unweighted
+aggregation. See [continuation notes](docs/CONTINUATION_0.405.0.md).
+
+**New in v0.404.0 (GLM score-test methods and separate hypotheses):**
+Ordinary and generalized constrained GLM results expose `score_test`,
+with joint tests and original-coordinate nonrobust separate scores for
+all translated families and links. The methods reuse the fitted predictor,
+weights and dispersion, and support expected or observed information.
+See [continuation notes](docs/CONTINUATION_0.404.0.md).
+
+**New in v0.403.0 (constrained GLM influence):**
+Generalized constrained GLM results now provide `get_influence`, with
+expected/observed leverage, studentized Pearson residuals, Cook's distance,
+one-step deletion coefficients, DFBETAS and prediction changes. Diagnostics
+are evaluated in the free coefficient space; reconstructed deletion estimates
+satisfy the restrictions. Fixed predictors and fully fixed models have explicit
+undefined-standardization conventions. See
+[continuation notes](docs/CONTINUATION_0.403.0.md).
+
+**New in v0.402.0 (constrained GLM prediction and marginal effects):**
+Generalized constrained GLM results now provide `predict`, `get_prediction`
+and `get_margeff`. Linear and conditional-mean predictions, delta and
+endpoint confidence intervals, and marginal effects use the fitted covariance
+in the free coefficient coordinates, including fully fixed and robust fits.
+All translated families and links are supported. Invalid endpoint intervals
+are flagged without discarding valid mean estimates. See
+[continuation notes](docs/CONTINUATION_0.402.0.md).
+
+**New in v0.401.0 (fully constrained GLMs):**
+`glm_fit_constrained_general` accepts full-rank equality restrictions across
+all seven translated GLM families and links. The model has zero free
+coefficients and uses the supplied predictor directly; scale, deviance,
+likelihood, information criteria, and optional likelihood comparisons are
+available. Covariance is zero and individual Wald tests are undefined.
+The extension reuses upstream GLM diagnostic equations; statsmodels 0.14.6
+cannot fit a zero-column design through `fit_constrained`. See
+[continuation notes](docs/CONTINUATION_0.401.0.md).
+
+**New in v0.400.0 (selected-model GLM inference):**
+All seven GLM families support optional fixed, Pearson or deviance dispersion
+and HC0–HC3, HAC or clustered covariance following elastic-net selected-model
+refitting. Use `refit=.true.`, `refit_scale` or `refit_scale_type`, and
+`cov_type` with the usual covariance arguments. Penalty estimation is unchanged;
+only the unpenalized selected model receives these options. See
+[continuation notes](docs/CONTINUATION_0.400.0.md).
+
+**New in v0.399.0 (discrete-family GLM dispersion):**
+`glm_binomial`, `glm_poisson`, `glm_negative_binomial` and its log alias
+accept `fixed_scale` or `scale_type="X2"`/`"dev"` for all translated links,
+including generalized constrained fits. Unit scale remains the default.
+Model covariance scales with dispersion; robust covariance is invariant.
+Grouped-binomial Pearson scale and discrete-family working likelihoods follow
+statsmodels 0.14.6 conventions. See [continuation notes](docs/CONTINUATION_0.399.0.md).
+
+**New in v0.398.0 (Gaussian GLM ridge with estimated dispersion):**
+`glm_gaussian_fit_regularized` and `glm_power_fit_regularized(family='gaussian')`
+accept `estimate_scale=.true.` with `l1_wt=0.0_dp`, for identity, log and
+signed inverse links, including both observation weight types, offsets and
+log exposure. The solver minimizes the objective consistent with upstream's
+Pearson-scaled ridge score; its reported Gaussian likelihood is evaluated at
+the resulting Pearson scale. This avoids the objective/gradient inconsistency
+in statsmodels 0.14.6's default ridge optimizer. Fixed-scale behavior remains
+the default for compatibility. See [continuation notes](docs/CONTINUATION_0.398.0.md).
+
+**New in v0.397.0 (continuous-family GLM dispersion):**
+`glm_gamma`, `glm_inverse_gaussian`, and their legacy log-link wrappers
+accept `fixed_scale` or `scale_type="dev"`/`"X2"`. Gaussian accepts the
+same scale-type options (deviance and Pearson chi-square coincide).
+The generalized constrained GLM fitter forwards these options for all
+four continuous/power-variance families. Weighted likelihood, covariance,
+and fitted variance use the selected scale; robust score covariance remains
+scale-invariant. See [continuation notes](docs/CONTINUATION_0.397.0.md).
+
+**New in v0.396.0 (general equality-constrained GLMs):**
+`glm_fit_constrained_general` fits all translated ordinary GLM family/link
+combinations under linear restrictions `R beta = q` with at least one free
+coefficient. Uses a rank-revealing orthonormal null-space basis, offsets,
+frequency/variance weights, grouped binomial trials, and model-based or
+robust covariance transformed back to full coefficient coordinates.
+Includes fixed-coordinate inference, effective residual df, likelihood
+criteria, and optional unrestricted likelihood comparisons (approximate
+when the dispersion is estimated by non-ML methods). The old canonical
+interface is unchanged. See [continuation notes](docs/CONTINUATION_0.396.0.md).
+
+**New in v0.395.0 (generalized GLM score tests):**
+`glm_score_test_general` fits a null GLM and jointly tests omitted regressors
+for all translated ordinary families and links. `glm_score_test_from_eta`
+accepts a restricted linear predictor and a nuisance design, including a
+null-space design for nonzero linear restrictions. Both support weighted
+expected or observed information, grouped binomial trials, and HC0 with
+optional statsmodels-compatible centering (the default for the new APIs).
+Identifiable test directions are rank-revealed after nuisance projection.
+Previous canonical score-test APIs are unchanged. See
+[continuation notes](docs/CONTINUATION_0.395.0.md).
+
+**New in v0.394.0 (generalized GLM influence):** `glm_influence` now
+supports all translated ordinary GLM families and links, including fixed-alpha
+NB2, general power links, frequency and variance weights and grouped binomial
+trials. Each of the three ordinary GLM result types provides `get_influence`
+with expected or observed information. Includes leverage, studentized Pearson
+residuals, Cook's distance, DFBETAS and one-step parameter/prediction changes.
+Zero-frequency rows have zero leverage and deletion changes; weighted
+influence follows the upstream approximation, not literal weighted-row
+refitting. See [continuation notes](docs/CONTINUATION_0.394.0.md).
+
+**New in v0.393.0 (weighted Tweedie power and deviance dispersion):**
+`estimate_tweedie_power` now accepts frequency and variance weights and
+real-valued effective residual degrees of freedom, while retaining the
+integer overload. It solves the weighted upstream Pearson equation using
+centered log moments. `glm_tweedie` and `glm_tweedie_log` accept
+`scale_type='dev'` for deviance divided by effective residual df, or
+`scale_type='X2'` for the previous Pearson default. The existing alternating
+`glm_tweedie_fit_power` convenience wrapper now propagates weights and scale
+choice and accepts brackets in [0,4] (positive responses required if the
+bracket reaches 2). See [continuation notes](docs/CONTINUATION_0.393.0.md).
+
+**New in v0.392.0 (upstream Tweedie EQL and endpoint likelihoods):**
+`tweedie_loglike_obs` and `tweedie_loglike` accept `eql=.true.` for the
+extended quasi-likelihood on positive responses with `1 < var_power < 2`.
+At powers 1 and 2 both modes use upstream's Poisson and Gamma likelihoods.
+Ordinary and fixed-scale regularized Tweedie fits now accept `0 <= var_power
+<= 4`, keeping positive fitted means; zeros are permitted only below power
+2. Ordinary fits accept `fixed_scale` as well as default Pearson dispersion.
+Outside `[1,2]`, mean estimation remains available but `llf`, AIC and BIC
+are NaN, as the upstream normalized likelihood is unavailable. Positive
+frequency zero responses are incompatible with finite interior-power EQL;
+use exact compound-Poisson likelihood for those data. See
+[continuation notes](docs/CONTINUATION_0.392.0.md).
+
+**New in v0.391.0 (upstream Tweedie exact likelihood):**
+`tweedie_loglike_obs` evaluates the compound-Poisson log mass at zero and
+log density at positive responses for `1 < var_power < 2`; `tweedie_loglike`
+aggregates frequency-weighted observations, with analytic weights dividing
+scale. A centered, log-domain Wright series with adaptive tail truncation
+avoids overflow of the ordinary Wright function. Ordinary and refitted
+Tweedie GLMs now return likelihood-based `llf`, `aic`, and `bic_llf`, without
+changing their fitting objective or covariance. Penalized-only fits return
+`llf` but leave AIC/BIC undefined. See
+[continuation notes](docs/CONTINUATION_0.391.0.md) for numerical limits.
+
+**New in v0.390.0 (upstream Tweedie GLM elastic net):**
+`glm_tweedie_fit_regularized` and `glm_power_fit_regularized` with
+`family='tweedie'` support log, identity, square-root, inverse, inverse-squared
+and general nonzero power links, weighted fixed-dispersion Lasso, ridge and
+elastic net, KKT diagnostics, selected-model refits and marginal effects.
+Exact density normalization was added in v0.391.0. See
+[continuation notes](docs/CONTINUATION_0.390.0.md).
+
+**New in v0.389.0 (upstream Gaussian GLM elastic net):**
+`glm_gaussian_fit_regularized` supports identity, log and signed inverse
+links, scalar and coefficient-specific Lasso/ridge/elastic-net penalties,
+frequency and variance weights, offsets, log exposure, KKT diagnostics,
+predictions and selected-model refits with estimated or known dispersion.
+Penalty dispersion is fixed by default (one); v0.398.0 adds the upstream
+Pearson-scaled ridge score option. See [continuation notes](docs/CONTINUATION_0.389.0.md).
+
+**New in v0.388.0 (upstream Tweedie GLM power links):**
+`glm_tweedie` supports compound-Poisson variance powers `1 < var_power < 2`,
+log (default), identity, square-root, inverse, inverse-squared and general
+nonzero power links. Non-log fits use positive-domain Fisher scoring with
+frequency and variance weights, offsets, supplied or automatic starts,
+Pearson dispersion, stable deviance, prediction, robust covariance and
+marginal effects. Non-log regularization was added in v0.390.0 and exact
+density normalization in v0.391.0. See [continuation notes](docs/CONTINUATION_0.388.0.md).
+
+**New in v0.387.0 (upstream Gaussian GLMs):**
+`glm_gaussian` supports identity (default), log and inverse links, frequency
+and variance weights, offsets, log-link exposure, estimated or fixed scale,
+weighted likelihood and score-based robust covariance (HC0–HC3, HAC and
+one-/two-way cluster). Inverse means can be negative; mixed-sign inverse
+fits require feasible supplied starts. The existing prediction, variance
+and marginal-effects methods are supported. See
+[continuation notes](docs/CONTINUATION_0.387.0.md).
+
+**New in v0.386.0 (upstream GLM marginal effects):**
+`get_margeff` now handles all eight binomial and all five fixed-alpha NB2
+link classes supported by the translated fitters, with `dydx`, `eydx`,
+`dyex`, `eyex`, dummy/count contrasts, all five evaluation modes, analytic
+Jacobians and delta-method covariance. `glm_mean_marginal_effects` accepts
+`nb_alpha`, `link_power` and `probability_mean` for standalone evaluation.
+Offsets are held fixed (a Fortran extension beyond upstream); average effects
+are unweighted. Penalized results without a refit return point estimates only.
+See [continuation notes](docs/CONTINUATION_0.386.0.md).
+
+**New in v0.385.0 (upstream fixed-alpha NB2 GLM elastic net):**
+`glm_negative_binomial_fit_regularized` supports Lasso, ridge and elastic-net
+fitting for all five negative-binomial GLM link classes, including positive
+and negative power exponents, real frequency and variance weights, offsets,
+log-link exposure and selected-model refits. `alpha` is the fixed NB2
+variance parameter; `penalty_alpha` or `alpha_vector` specifies shrinkage.
+Results include KKT diagnostics, likelihood, predictions and model-based
+refit covariance. See [continuation notes](docs/CONTINUATION_0.385.0.md).
+
+**New in v0.384.0 (upstream fixed-alpha negative-binomial GLM links):**
+`glm_negative_binomial` is a family-name alias for the existing
+`glm_negative_binomial_log` fitter. The optional `link` argument now accepts
+`"identity"`, `"cloglog"`, `"negative_binomial"` (canonical, same alpha as the
+family) and `"power"` (nonzero `link_power`), in addition to the default `"log"`.
+All support weighted fitting, predictions, expected-information covariance and
+HC0–HC3, HAC and one-/two-way cluster covariance. Non-log fits enforce their
+interior domains, and exposure remains log-only. See
+[continuation notes](docs/CONTINUATION_0.384.0.md).
+
+**New in v0.383.0 (upstream weighted NB2 GLM and robust covariance):**
+`glm_negative_binomial_log` now accepts fractional and zero frequency weights,
+nonnegative real responses and supplied starting coefficients. It reports
+real-valued effective residual df, weighted residual diagnostics, and HC0–HC3,
+HAC and one-/two-way cluster covariance using observed information. Alpha
+remains fixed; scale is one. See
+[continuation notes](docs/CONTINUATION_0.383.0.md).
+
+**New in v0.382.0 (upstream probability-domain binomial GLM regularization):**
+`glm_binomial_fit_regularized` now supports `link="identity"`, `"log"` and
+`"logc"` (including the log-complement aliases). All eight binomial-family
+links listed in statsmodels 0.14.6 support weighted Lasso, ridge and elastic
+net with scalar or coefficient-specific penalties and selected-model refits.
+The three new links enforce interior probabilities and support automatic or
+supplied feasible starting coefficients. See
+[continuation notes](docs/CONTINUATION_0.382.0.md).
+
+**New in v0.381.0 (upstream probability-constrained binomial GLM links):**
+`glm_binomial` accepts `link="identity"`, `"log"` and `"logc"` (also
+`"log-complement"` and `"log_complement"` for the latter). All eight binomial
+links listed in statsmodels 0.14.6 now support ordinary weighted fitting,
+grouped trials, offsets and model-based/robust covariance. New links require
+interior fitted probabilities; both response overloads accept `start_params`.
+See [continuation notes](docs/CONTINUATION_0.381.0.md).
+
+**New in v0.380.0 (upstream noncanonical Poisson GLM regularization):**
+`glm_poisson_fit_regularized` accepts `link="identity"` and `"sqrt"`, as well
+as the default log link. Weighted Lasso/ridge/elastic-net fitting uses a
+positive predictor domain, automatic or supplied feasible starts, and
+selected-model refits with Fisher-information covariance. See
+[continuation notes](docs/CONTINUATION_0.380.0.md).
+
+**New in v0.379.0 (upstream noncanonical Poisson GLM links):**
+`glm_poisson` accepts `link="identity"` and `"sqrt"` in addition to the default
+log link. Frequency/variance weights, offsets, feasible starts, predictions,
+likelihood diagnostics, ordinary marginal effects and model-based/robust
+covariance are available. Non-log fits enforce a strictly positive linear
+predictor and reject exposure. See [continuation notes](docs/CONTINUATION_0.379.0.md).
+
+**New in v0.378.0 (upstream noncanonical binomial GLM regularization):**
+`glm_binomial_fit_regularized` now accepts all five supported binomial links,
+including probit, complementary log-log, log-log and cauchit. Lasso, ridge,
+elastic net, weighted/grouped responses, KKT diagnostics and selected-model
+Fisher-information covariance are available. See
+[continuation notes](docs/CONTINUATION_0.378.0.md).
+
+**New in v0.377.0 (upstream noncanonical binomial GLM links):**
+`glm_binomial` accepts `link="probit"`, `"cloglog"`, `"loglog"`, and `"cauchit"`
+(alias `"cauchy"`), in addition to the default logit. Weighted fitting,
+grouped trials, offsets, predictions, expected-information and observed-
+information sandwich covariance are supported. See
+[continuation notes](docs/CONTINUATION_0.377.0.md).
+
+**New in v0.376.0 (upstream weighted canonical GLM regularization):**
+`glm_binomial_fit_regularized` and `glm_poisson_fit_regularized` support
+Lasso, ridge and elastic net, frequency/variance weights, grouped trials,
+exposure, coefficient-specific penalties, KKT diagnostics and selected-model
+refits. See [continuation notes](docs/CONTINUATION_0.376.0.md).
+
+**New in v0.375.0 (upstream robust canonical GLM inference):**
+`glm_binomial` and `glm_poisson` accept `cov_type="HC0"` through `"HC3"`,
+Bartlett or uniform HAC, and one- or two-way cluster covariance, with frequency
+and variance weights, grouped binomial trials and Poisson exposure. GLM HC
+labels are aliases for score-based White covariance in statsmodels 0.14.6.
+See [continuation notes](docs/CONTINUATION_0.375.0.md).
+
+**New in v0.374.0 (upstream weighted canonical GLMs):**
+`glm_binomial` and `glm_poisson` accept frequency and variance weights,
+including fractional and zero frequencies. Binomial supports proportions
+and two-column success/failure responses; Poisson supports log-link exposure
+and variance-weighted rates. Effective residual df, likelihood, deviance,
+Pearson statistics and nonrobust inference follow statsmodels conventions.
+See [continuation notes](docs/CONTINUATION_0.374.0.md).
+
+**New in v0.373.0 (upstream weighted GLM regularization):**
+`glm_power_fit_regularized` accepts `freq_weights` and `var_weights` for all
+supported Gamma, inverse Gaussian and Tweedie links, with weighted
+L1/ridge/elastic-net fits, KKT diagnostics and selected-model fixed-scale
+refits. The penalty uses physical row count, while effective residual df
+uses summed frequencies. See [continuation notes](docs/CONTINUATION_0.373.0.md).
+
+**New in v0.372.0 (upstream robust GLM inference):** Gamma and inverse
+Gaussian (all supported links) and log-link Tweedie now accept `cov_type`
+for score-based HC0–HC3 (identical in upstream GLMResults 0.14.6), HAC
+(Bartlett/uniform), and one- or two-way cluster covariance. Observed-information
+sandwich inference supports frequency and variance weights, including zero
+frequencies, and leaves the point fit unchanged. See
+[continuation notes](docs/CONTINUATION_0.372.0.md).
+
+**New in v0.371.0 (upstream weighted GLMs):** Gamma and inverse Gaussian
+across all supported links, plus log-link Tweedie, accept `freq_weights`
+and `var_weights`. Weighted IRLS, Pearson scale, likelihood (Gamma/IG),
+expected-information covariance and weighted fitted variances preserve the
+frequency/precision distinction. `glm_power_results%df_resid` is now real(dp)
+for fractional frequencies; `nobs_effective` is the sum of frequencies.
+See [continuation notes](docs/CONTINUATION_0.371.0.md).
+
+**New in v0.370.0 (upstream positive-response GLM regularization):**
+`glm_power_fit_regularized` adds `link="inverse"`, `"identity"`, and (inverse
+Gaussian only) `"inverse_squared"` with the existing L1/ridge/elastic-net
+criterion, feasible starts, positive-domain backtracking, coefficient
+selection, fixed-scale refits and fitted-result margins. Log remains the
+backward-compatible default. See [continuation notes](docs/CONTINUATION_0.370.0.md).
+
+**New in v0.369.0 (upstream Gamma and inverse Gaussian links):**
+`glm_gamma` supports inverse (default), identity and log links;
+`glm_inverse_gaussian` supports inverse squared (default), inverse, identity
+and log. Positive-domain, response/design-scaled Fisher scoring supports
+optional starting coefficients and offsets, Pearson dispersion, expected
+information covariance, prediction and fitted marginal effects. Existing
+log-link APIs are preserved. See [continuation notes](docs/CONTINUATION_0.369.0.md).
+
+**New in v0.368.0 (upstream multivariate LS hypothesis tests):**
+`fit%mv_test(L,M,C)` tests general affine multivariate hypotheses using saved
+least-squares statistics; `fit%mv_test()` tests each design column, with an
+optional `skip_intercept_test`. Wilks, Pillai, Hotelling–Lawley, and Roy
+statistics use a scaled Cholesky/SVD calculation. The standalone
+`manova_from_fit` accepts sufficient statistics from external least-squares
+fits. See [continuation notes](docs/CONTINUATION_0.368.0.md).
+
+**New in v0.367.0 (upstream Probit treatment selection):**
+`teffects_fit(..., propensity_exog=z, selection_model="probit")` fits a binary
+Probit selection model and uses its observed likelihood information and
+propensity derivatives for joint HC0 inference. All five treatment-effect
+estimators and all three target groups are supported. Logit remains the
+default; known probabilities remain supported. See
+[continuation notes](docs/CONTINUATION_0.367.0.md).
+
+**New in v0.366.0 (upstream treatment-effect diagnostics):**
+`overlap_summary` reports raw propensity quantiles and clipping counts by
+population; `balance_table` reports unweighted and normalized IPW-weighted
+covariate means and fixed-scale standardized differences for ATE, ATT, and
+ATU. Both standalone routines and fitted-result methods are available.
+See [continuation notes](docs/CONTINUATION_0.366.0.md).
+
+**New in v0.365.0 (upstream treatment-effect translation):**
+AIPW and AIPW-WLS now support `effect_group=1` (treated) and `effect_group=0`
+(untreated), including joint GMM inference. `teffects_fit(..., ps_bounds=...)`
+optionally clips propensity scores consistently in estimates and downstream
+moment equations. Raw scores and clipping counts are available in the result;
+selection-model inference uses the original unclipped likelihood. Omitted bounds
+preserve the legacy unclipped default; `[0.001_dp, 0.999_dp]` explicitly selects
+the current Python default. See [continuation notes](docs/CONTINUATION_0.365.0.md).
+
+**New in v0.364.0 (upstream binomial confidence interval translation):**
+`proportion_confint(..., method="binom_test")` now supports two-sided exact
+probability-ordered confidence intervals. Explicit breakpoint inversion
+returns the conservative enclosing interval of the accepted set, which may
+be wider than the upstream first-root solution for disconnected sets.
+`binom_test` now locates the opposite probability tail by binary search
+instead of enumerating outcomes. See [continuation notes](docs/CONTINUATION_0.364.0.md).
+
+**New in v0.363.0 (upstream GLM marginal-effects translation):**
+Gamma, inverse-Gaussian and Tweedie log-link fits now implement `get_margeff`,
+including stored training designs and offsets, discrete predictor contrasts,
+elasticities and delta-method covariance. `glm_mean_marginal_effects` also
+accepts externally fitted coefficients for identity, reciprocal, inverse-squared,
+square-root, log, logit and probit links. Penalized fits without a refit return
+point estimates only. See [continuation notes](docs/CONTINUATION_0.363.0.md).
+
+**New in v0.362.0 (upstream translation):**
+`teffects_fit` now provides HC0 joint-GMM standard errors, covariance, z-tests
+and confidence intervals for all five previously implemented treatment-effect
+estimators and their supported target populations. The analytic influence
+function accounts for fitted logistic selection and outcome regression
+uncertainty; supplied propensity scores are treated as known. See
+[continuation notes](docs/CONTINUATION_0.362.0.md).
+
+**New in v0.361.0 (upstream translations):**
+`cov_nearest(...,min_diag=...)` repairs matrices with zero or negative variances
+by flooring the diagonal before correlation projection. `multivariate_ls_fit`
+provides standalone multivariate least squares with a shared scaled SVD,
+coefficient and residual covariances, t/F/Wald tests, confidence intervals,
+prediction, leverage and Mahalanobis residual distances. See
+[continuation notes](docs/CONTINUATION_0.361.0.md).
+
+**New in v0.360.0 (upstream translation, statsmodels development series):**
+`innovations` now estimates general nonseasonal ARMA models using the long-MA
+innovations recursion and Toeplitz AR recovery. Optional `ar_order` and `m`
+arguments preserve legacy pure-MA calls; `armax_gls_fit` supports the new ARMA
+estimator in feasible GLS. See [continuation notes](docs/CONTINUATION_0.360.0.md).
+
+**New in v0.359.0 (upstream translation, statsmodels development series):**
+`vif`, `vif_ridge` and `collinear_index` implement vectorized multicollinearity
+and ridge diagnostics, covariance/correlation input, and sequential removal
+of redundant columns. A single symmetric eigendecomposition is reused for
+all requested ridge penalties. See [continuation notes](docs/CONTINUATION_0.359.0.md).
+
+**New in v0.358.0 (upstream translation, statsmodels development series):**
+`confint_proportions_paired` implements Newcombe and Wald paired risk-difference
+confidence intervals, including stable calculations for nearly concordant
+pairs. `hpfilter(...,one_sided=.true.)` provides causal HP trend-cycle
+estimates using exact diffuse initialization and a two-state linear-time
+Kalman recursion. See [continuation notes](docs/CONTINUATION_0.358.0.md).
+
+**New in v0.357.0 (upstream translation, statsmodels 0.15.1 development):**
+`dunnett_t3` and `pairwise_dunnett_t3` provide unequal-variance pairwise mean
+comparisons with simultaneous intervals and adjusted p-values. Four new
+studentized maximum-modulus distribution routines use direct adaptive tail
+integration and stable quantile inversion. Also corrects the character-group
+Games–Howell dispatch.
+See [continuation notes](docs/CONTINUATION_0.357.0.md).
+
+**New in v0.356.0 (upstream translation, newer statsmodels development series):**
+`krippendorff_alpha` computes nominal, ordinal, interval and ratio inter-rater
+agreement, including NaN missing ratings and arbitrary numbers of raters.
+The exact nominal, ordinal and interval algorithms avoid dense coincidence
+matrices; ratio uses linear-memory pairwise summation.
+See [continuation notes](docs/CONTINUATION_0.356.0.md).
+
+**New in v0.355.0 (upstream translation, statsmodels 0.15):**
+`proportion_confint` and `confint_poisson` support one-sided confidence bounds
+with the upstream `alternative` convention. Direct beta-tail inversion improves
+extreme-tail accuracy; optimized Poisson E-test grid calculations are stabilized.
+See [continuation notes](docs/CONTINUATION_0.355.0.md).
+
+**New in v0.354.0 (upstream translation, statsmodels 0.15):**
+`hurdle_fit_regularized` implements L1-penalized hurdle likelihoods with Poisson,
+NB1 and NB2 zero and main components, scalar or parameter-specific penalties,
+raw-parameter KKT diagnostics and selected-coefficient observed information.
+See [continuation notes](docs/CONTINUATION_0.354.0.md).
+
+**New in v0.353.0 (upstream translation, statsmodels 0.15+):**
+`rlm_det_smm` implements deterministic robust MM regression, using an S-estimate
+or supplied starting values, continuous efficiency tuning, fixed-scale and
+adaptive-scale refinement with fallback, and H1 inference. See
+[continuation notes](docs/CONTINUATION_0.353.0.md).
+
+**New in v0.352.0 (upstream translation, statsmodels 0.15+):**
+`rlm_det_s` implements deterministic robust S regression, with covariance-based
+starting subsets, optional additional starts, rank-revealing weighted least
+squares, accurately solved S-scale and H1 inference. See
+[continuation notes](docs/CONTINUATION_0.352.0.md).
+
+**New in v0.351.0 (upstream translation, statsmodels 0.15+):**
+`cov_det_mm` implements deterministic robust MM location and covariance,
+with DetS initialization, continuous normal-model location-efficiency tuning,
+fixed-scale shape refinement and robust observation weights. See
+[continuation notes](docs/CONTINUATION_0.351.0.md).
+
+**New in v0.350.0 (upstream translation, statsmodels 0.15+):**
+`cov_det_s` implements deterministic robust S location and scatter, with
+Tukey biweight tuning, 22 multivariate starting candidates, determinant-one
+shape normalization and accurate solution of the S-scale constraint. See
+[continuation notes](docs/CONTINUATION_0.350.0.md).
+
+**New in v0.349.0 (upstream translation, statsmodels 0.15+):**
+`cov_det_mcd` implements deterministic minimum covariance determinant location
+and scatter estimation with 22 multivariate starting candidates, C-steps,
+log-determinant selection and optional chi-square reweighting. See
+[continuation notes](docs/CONTINUATION_0.349.0.md).
+
+**New in v0.348.0 (upstream translation, statsmodels 0.15.0):**
+`ols`, `wls` and `cov_cluster` support CRV3 and mean-centered cluster-jackknife
+covariances, finite-cluster covariance correction and cluster-based inference
+with optional Student t tests. Rank loss after cluster deletion is reported
+explicitly. See [continuation notes](docs/CONTINUATION_0.348.0.md).
+
+**New in v0.347.0 (upstream translation, statsmodels 0.15.0):**
+`local_projections_fit` estimates Jordà local-projection impulse responses with
+a common regression sample, multiple shocks, exogenous controls, Newey–West
+standard errors, pointwise confidence intervals and cumulative effects. See
+[continuation notes](docs/CONTINUATION_0.347.0.md).
+
+**New in v0.346.0 (upstream translation):** `nonequivalence_poisson_2indep`,
+`samplesize_confint_proportion`, `chisquare_effectsize`, and standalone `ztest`,
+`zconfint`, `ztost` with configurable `ddof`. See
+[continuation notes](docs/CONTINUATION_0.346.0.md).
+
+**New in v0.345.0 (upstream translation):** `confint_noncentrality`,
+`confint_effectsize_oneway`, `convert_effectsize_fsqu`, Wellek effect-size
+conversions and `simulate_power_equivalence_oneway` fill gaps in
+`statsmodels.stats.oneway`. See [continuation notes](docs/CONTINUATION_0.345.0.md).
+
+**Extension in v0.344.0:** `spectral_independence_test` provides Gaussian-integrated
+characteristic-function tests of pairwise serial dependence with exact kernels,
+random Fourier frequency pairs and whole-row permutation inference under IID.
+See `docs/CONTINUATION_0.344.0.md` for assumptions and resource limits.
+
+**Extension in v0.343.0:** `multivariate_spectral_test` extends generalized spectral
+testing to multivariate series using exact streaming Gaussian kernels or
+random Fourier projections, with synchronized wild-bootstrap inference.
+See `docs/CONTINUATION_0.343.0.md` for assumptions and resource limits.
+
+**Extension in v0.342.0:** `mddm_select_lag` selects diagnostic lag orders and matrix
+norms using cumulative MDDM tests, synchronized bootstrap draws and pooled-rank
+simultaneous p-values. See `docs/CONTINUATION_0.342.0.md` for assumptions.
+
+**Extension in v0.341.0:** `var_mddm_test` and `mddm_refit_test` provide fixed-design
+wild-bootstrap MDDM specification tests with model refitting, rank-revealing
+least squares and an optional user-defined conditional-mean model callback.
+See `docs/CONTINUATION_0.341.0.md` for assumptions and limitations.
+
+**Extension in v0.340.0:** `lagged_mddm_test` provides lag-specific, weighted
+pairwise and joint-lag martingale difference diagnostics for multivariate
+time-series residuals, with optional fixed-design known-mean bootstrap.
+Model-refitting inference for estimated parameters is available in v0.341.0. See `docs/CONTINUATION_0.340.0.md`.
+
+**Extension in v0.339.0:** `linmdd_test` provides residual-based conditional-mean
+independence tests after linear control adjustment, rank-revealing QR,
+predictor-only permutation and fixed-design refitted wild-bootstrap inference.
+See `docs/CONTINUATION_0.339.0.md` for assumptions and limitations.
+
+**Extension in v0.338.0:** `mddm_test` provides multivariate conditional-mean
+independence tests using trace, Frobenius and spectral statistics with a
+fixed-design wild bootstrap, scalar-predictor sorting and scaled outputs.
+See `docs/CONTINUATION_0.338.0.md`.
+
+**Extension in v0.337.0:** `vecvmddm_fit`, `lagged_vecvmddm_fit`, `cuc_fit` and
+`cuc_joint_diagonalize` provide vectorized volatility MDD matrices, covariance
+whitening, conditionally uncorrelated component estimation and analytic
+orthogonal joint diagonalization. See `docs/CONTINUATION_0.337.0.md`.
+
+**Extension in v0.336.0:** `lagged_vmddm_fit` provides cumulative and joint-lag
+volatility MDD matrices for principal volatility component analysis,
+full-series scores and complementary directions, and numerical, fixed or
+(regularized) eigenvalue-ratio component selection.
+See `docs/CONTINUATION_0.336.0.md`.
+
+**Extension in v0.335.0:** `vmddm_fit` estimates volatility martingale difference
+divergence matrices, including conditional covariance dependence, response
+eigenspaces, known-zero-mean or sample-centered responses, and an exact
+sorted algorithm for scalar conditioning. See `docs/CONTINUATION_0.335.0.md`.
+
+**Extension in v0.334.0:** `partial_mdd_statistics` and `partial_mdd_test` provide
+signed U-centered partial martingale difference divergence and correlation,
+multivariate control variables, stable projected distance calculations and
+seeded permutation inference. See `docs/CONTINUATION_0.334.0.md` for the
+exchangeability requirement and other limitations.
+
+**Extension in v0.333.0:** `mddm_select_rank` and `lagged_mddm_rank_fit` provide
+adjacent eigenvalue-ratio selection, relative-ridge regularization, and
+circular block-bootstrap rank stability and optional modal-rank selection.
+See `docs/CONTINUATION_0.333.0.md` for defaults and limitations.
+
+**Extension in v0.332.0:** `lagged_mddm_fit` provides cumulative pairwise and joint-lag
+MDD matrices for principal conditional-mean component analysis, including
+full-series scores and complementary loadings. See `docs/CONTINUATION_0.332.0.md`.
+
+**Extension in v0.331.0:** `mddm_fit`, `mdd_statistics_fast` and `mdd_screen`
+provide multivariate response divergence matrices, eigenspace dimension
+reduction, exact O(n log n) scalar MDD/MDC and marginal variable screening.
+See `docs/CONTINUATION_0.331.0.md`.
+
+**Extension in v0.330.0:** `mdd_statistics` and `mdd_test` provide martingale
+difference divergence and correlation, biased and U-centered estimators,
+multivariate predictors, and wild-bootstrap or permutation inference. See
+`docs/CONTINUATION_0.330.0.md`.
+
+**Extension in v0.329.0:** `dominguez_lobato_test` provides integrated conditional-mean
+Cramer–von Mises and Kolmogorov–Smirnov statistics, joint-lag conditioning,
+three wild-bootstrap distributions and fast sorted/Fenwick-tree computations.
+See `docs/CONTINUATION_0.329.0.md`.
+
+**Extension in v0.328.0:** `automatic_portmanteau_test` and `generalized_spectral_test`
+provide adaptive robust serial-correlation testing and nonlinear conditional-mean
+diagnostics with an efficient fixed-design wild bootstrap. See
+`docs/CONTINUATION_0.328.0.md`.
+
+**Extension in v0.327.0:** `wright_variance_ratio_test` and `automatic_variance_ratio_test`
+provide rank/sign tests with exact or simulated joint inference, Andrews automatic
+bandwidth selection, FFT acceleration, and wild-bootstrap AVR inference. See
+`docs/CONTINUATION_0.327.0.md`.
+
+**Extension in v0.326.0:** `chow_denning_test` tests variance ratios jointly across
+multiple horizons, with conservative asymptotic probabilities, three wild
+bootstrap multiplier distributions, and max-statistic adjusted p-values. See
+`docs/CONTINUATION_0.326.0.md`.
+
+**Extension in v0.325.0:** `bai_perron_fit` estimates globally optimal pure structural
+changes in linear regression, with minimum segment lengths, incremental QR,
+fixed break counts, complete break paths, and AIC/BIC selection. See
+`docs/CONTINUATION_0.325.0.md`.
+
+**Extension in v0.324.0:** `lo_rs_test`, `rescaled_range`, `rs_limit_cdf`, `rs_limit_sf`,
+`variance_ratio_test` and `detrended_fluctuation_analysis` provide long-memory
+diagnostics, heteroskedasticity-robust random-walk tests and linear or quadratic
+DFA. See `docs/CONTINUATION_0.324.0.md`.
+
 **New in v0.323.0:** `fractional_difference`, `fractional_integrate`, `arfima_filter`,
 `arfima_simulate`, `arfima_forecast`, `arfima_acovf`, `arfima_spectrum`, `gph_fit`,
 `local_whittle_fit` and `arfima_whittle_fit` provide fractional filtering, conditional
 forecasts and long-memory estimation. See `docs/CONTINUATION_0.323.0.md`.
 
-**New in v0.322.0:** `friedman_test`, `iman_davenport`, `kendall_w`,
+**Extension in v0.322.0:** `friedman_test`, `iman_davenport`, `kendall_w`,
 `quade_test`, `skillings_mack` and `blocked_rank_posthoc` provide rank-based
 complete and incomplete-block inference and adjusted paired comparisons.
 See `docs/CONTINUATION_0.322.0.md`.
@@ -32,13 +749,13 @@ and local polynomial smoothing, stable Chebyshev bases, custom kernels,
 pointwise confidence intervals and bandwidth selection. See
 `docs/CONTINUATION_0.318.0.md`.
 
-**New in v0.317.0:** `mixed_logit_fit`, `mixed_logit_evaluate`,
+**Extension in v0.317.0:** `mixed_logit_fit`, `mixed_logit_evaluate`,
 `mixed_logit_predict` and `mixed_logit_draws` provide continuous random-coefficient
 logit with normal and signed lognormal coefficients, correlated latent-normal
 preferences, shared panel draws, analytic scores and posterior-weighted
 prediction. See `docs/CONTINUATION_0.317.0.md`.
 
-**New in v0.316.0:** `latent_class_logit_fit`, `latent_class_logit_evaluate`,
+**Extension in v0.316.0:** `latent_class_logit_fit`, `latent_class_logit_evaluate`,
 `latent_class_logit_predict` and `latent_class_logit_select` provide finite-mixture
 alternative-specific logit with shared panel latent classes, weighted EM steps,
 posterior membership, optional ridge regularization and AIC/BIC selection. See
@@ -93,12 +810,12 @@ provide incremental moving means, moments, stable variances and order
 statistics, with lagged, centered and leading windows and column-wise
 processing. See `docs/CONTINUATION_0.307.0.md`.
 
-**New in v0.306.0:** `gaussian_mixture_fit` and `gaussian_mixture_select`
+**Extension in v0.306.0:** `gaussian_mixture_fit` and `gaussian_mixture_select`
 provide multivariate Gaussian mixture EM, four covariance structures, seeded
 multistart initialization, AIC/BIC model selection, posterior probabilities,
 classification and simulation. See `docs/CONTINUATION_0.306.0.md`.
 
-**New in v0.305.0:** `mvnormal_fit`, `mvt_fit` and `mv_elliptical_fit`
+**Extension in v0.305.0:** `mvnormal_fit`, `mvt_fit` and `mv_elliptical_fit`
 provide weighted multivariate Gaussian maximum likelihood, Student-t EM/ECME
 location and shape estimation, optional degrees-of-freedom estimation, diagonal
 shape regularization and convergence histories. See `docs/CONTINUATION_0.305.0.md`.
@@ -791,8 +1508,8 @@ point estimators** from `statsmodels.treatment.treatment_effects`:
 normalized inverse-probability weighting (IPW), regression adjustment (RA),
 augmented IPW (AIPW), AIPW with weighted outcome regressions, and IPW-weighted
 regression adjustment. Use provided propensity scores or fit a binomial-logit
-propensity model with the existing Fortran GLM implementation. Where supported,
-request ATE, ATT, or ATU.
+propensity model with the existing Fortran GLM implementation. Since v0.365.0,
+all five methods support ATE, ATT, or ATU, with optional `ps_bounds` clipping.
 
 ```fortran
 use statsmodels, only : teffects_fit, treatment_effects_results
@@ -803,9 +1520,11 @@ if (fit%status /= 0) error stop trim(fit%message)
 print *, fit%ate, fit%pom0, fit%pom1
 ```
 
-The current translation returns **point estimates only**; it does not yet
-implement statsmodels' joint-GMM inference or demonstrate that causal
-identification assumptions hold. See
+Since v0.362.0 the result includes joint-GMM HC0 inference (`inference_valid`,
+`cov_params`, `bse`, `zvalues`, `pvalues` and `conf_int()`) for the supported
+methods and groups. Supply `inference=.false.` for point estimates only.
+The inference does not establish that causal identification assumptions hold.
+See [v0.362.0 continuation notes](docs/CONTINUATION_0.362.0.md) and
 [v0.209.0 continuation notes](docs/CONTINUATION_0.209.0.md) for estimator
 formulas, API, verification, and limitations.
 

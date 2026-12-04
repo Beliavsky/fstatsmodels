@@ -26,7 +26,8 @@ module statsmodels_gee_constrained
     end type
 contains
     function gee_fit_constrained(y,x,groups,r,q,family,cov_struct,offset,time,dep_data, &
-            max_iter,tol,cov_type,min_residual,min_eigen,ddof,max_lag,grid,relaxation,score_test) result(res)
+            max_iter,tol,cov_type,min_residual,min_eigen,ddof,max_lag,grid,relaxation,score_test,alpha,var_power, &
+            ar1_time,statsmodels_compat,link,start_params) result(res)
         !! X includes any desired intercept. R has one column per column of X.
         !! At least one free coefficient and an identifiable reduced design are required.
         real(dp), intent(in) :: y(:)
@@ -49,8 +50,13 @@ contains
         logical, intent(in), optional :: grid
         real(dp), intent(in), optional :: relaxation
         logical, intent(in), optional :: score_test
+        real(dp), intent(in), optional :: alpha,var_power
+        real(dp), intent(in), optional :: ar1_time(:)
+        logical, intent(in), optional :: statsmodels_compat
+        character(len=*), intent(in), optional :: link
+        real(dp), intent(in), optional :: start_params(:)
         type(gee_constrained_results) :: res
-        real(dp), allocatable :: rs(:,:),qs(:),beta0(:),z(:,:),xr(:,:),off(:),beta(:)
+        real(dp), allocatable :: rs(:,:),qs(:),beta0(:),z(:,:),xr(:,:),off(:),beta(:),start_free(:)
         real(dp) :: nan,scale,rownorm,bound
         integer :: n,p,m,j,rank,istat
         logical :: test_restrictions
@@ -108,31 +114,45 @@ contains
         end if
         xr=matmul(x,z)
         off=off+matmul(x,beta0)
+        if (present(link).or.present(start_params)) then
+            if (res%cov_struct/='independence'.and.res%cov_struct/='exchangeable') then
+                res%message='GEE link or starting values currently require independence or exchangeable correlation'
+                return
+            end if
+        end if
+        if (present(start_params)) then
+            res%message='Require finite starting coefficients in original coordinates'
+            if (size(start_params)/=p.or..not.all(ieee_is_finite(start_params))) return
+            start_free=matmul(transpose(z),start_params-beta0)
+        end if
         select case(res%cov_struct)
         case('independence','exchangeable')
             allocate(res%reduced_fit,source=gee_fit(y,xr,groups,family=family,cov_struct=res%cov_struct, &
-                offset=off,max_iter=max_iter,tol=tol,cov_type=cov_type))
+                offset=off,max_iter=max_iter,tol=tol,cov_type=cov_type,alpha=alpha,var_power=var_power, &
+                link=link,start_params=start_free))
         case('autoregressive','ar1')
             allocate(res%reduced_fit,source=gee_ar1_fit(y,xr,groups,family=family,offset=off, &
-                max_iter=max_iter,tol=tol,cov_type=cov_type))
+                max_iter=max_iter,tol=tol,cov_type=cov_type,alpha=alpha,var_power=var_power, &
+                time=ar1_time,statsmodels_compat=statsmodels_compat))
         case('nested')
             if (.not.present(dep_data)) then
                 res%message='Nested GEE requires dep_data'
                 return
             end if
             allocate(res%reduced_fit,source=gee_nested_fit(y,xr,groups,dep_data,family=family,offset=off, &
-                max_iter=max_iter,tol=tol,min_residual=min_residual,cov_type=cov_type))
+                max_iter=max_iter,tol=tol,min_residual=min_residual,cov_type=cov_type,alpha=alpha,var_power=var_power))
         case('unstructured')
             if (.not.present(time)) then
                 res%message='Unstructured GEE requires integer measurement occasions'
                 return
             end if
             allocate(res%reduced_fit,source=gee_unstructured_fit(y,xr,groups,time,family=family,offset=off, &
-                max_iter=max_iter,tol=tol,min_eigen=min_eigen,ddof=ddof,relaxation=relaxation,cov_type=cov_type))
+                max_iter=max_iter,tol=tol,min_eigen=min_eigen,ddof=ddof,relaxation=relaxation,cov_type=cov_type, &
+                alpha=alpha,var_power=var_power))
         case('stationary')
             allocate(res%reduced_fit,source=gee_stationary_fit(y,xr,groups,time=time,family=family,offset=off, &
                 max_iter=max_iter,tol=tol,min_eigen=min_eigen,max_lag=max_lag,grid=grid, &
-                relaxation=relaxation,cov_type=cov_type))
+                relaxation=relaxation,cov_type=cov_type,alpha=alpha,var_power=var_power))
         case default
             res%message='Unsupported constrained GEE working correlation'
             return

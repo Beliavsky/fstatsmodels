@@ -2,8 +2,8 @@
 ! Independent Fortran implementation of statsmodels.stats.inter_rater (BSD-3-Clause).
 ! Agreement measures use statsmodels 0.14.6 normalization and variance conventions.
 module statsmodels_inter_rater
-    use, intrinsic :: iso_fortran_env, only : real64
-    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_value, ieee_quiet_nan
+    use, intrinsic :: iso_fortran_env, only : real64, int64
+    use, intrinsic :: ieee_arithmetic, only : ieee_is_finite, ieee_is_nan, ieee_value, ieee_quiet_nan
     implicit none
     private
     integer, parameter :: dp = real64
@@ -12,6 +12,13 @@ module statsmodels_inter_rater
 
     public :: rater_counts_results, kappa_results
     public :: aggregate_raters, to_table, fleiss_kappa, randolph_kappa, cohens_kappa
+
+    public :: krippendorff_alpha
+
+    interface krippendorff_alpha
+        module procedure krippendorff_alpha_real
+        module procedure krippendorff_alpha_integer
+    end interface krippendorff_alpha
 
     type :: rater_counts_results
         !! Output of conversion of raw categorical ratings to count tables.
@@ -58,6 +65,266 @@ module statsmodels_inter_rater
     end interface cohens_kappa
 
 contains
+
+    function krippendorff_alpha_integer(data, level) result(alpha)
+        !! Convenience overload for complete integer ratings.
+        integer, intent(in) :: data(:,:)
+        character(len=*), optional, intent(in) :: level
+        real(dp) :: alpha
+
+        alpha = krippendorff_alpha_real(real(data, dp), level)
+    end function krippendorff_alpha_integer
+
+    function krippendorff_alpha_real(data, level) result(alpha)
+        !! Subjects in rows, raters in columns; NaNs denote missing ratings.
+        !! Compute half the observed and expected disagreement sums directly,
+        !! without a subject-by-category or category-by-category matrix.
+        real(dp), intent(in) :: data(:,:)
+        character(len=*), optional, intent(in) :: level
+        real(dp) :: alpha
+        character(len=:), allocatable :: method
+        integer, allocatable :: offsets(:), frequency(:), local(:), touched(:)
+        real(dp), allocatable :: ratings(:), values(:)
+        integer :: ns, nr, n, nc, m, i, j, k, a, b, nt, previous, e
+        real(dp) :: x, origin, center, pair_sum, observed, expected, correction, term, tmp
+
+        alpha = ieee_value(0.0_dp, ieee_quiet_nan)
+        method = 'nominal'
+        if (present(level)) method = trim(level)
+        do i = 1, len(method)
+            k = iachar(method(i:i))
+            if (k >= iachar('A') .and. k <= iachar('Z')) method(i:i) = achar(k+iachar('a')-iachar('A'))
+        end do
+        select case (method)
+        case ('nominal', 'ordinal', 'interval', 'ratio')
+        case default
+            return
+        end select
+        if (size(data, kind=int64) >= int(huge(n), int64)) return
+        ns = size(data, 1)
+        nr = size(data, 2)
+        if (ns == 0 .or. nr == 0) return
+        allocate(offsets(0:ns))
+        offsets(0) = 0
+        ! Validate all observed entries, including unpaired ratings (as upstream).
+        do i = 1, ns
+            m = 0
+            do j = 1, nr
+                x = data(i,j)
+                if (ieee_is_nan(x)) cycle
+                if (.not. ieee_is_finite(x)) return
+                if (method == 'ratio') then
+                    if (x < 0.0_dp) return
+                end if
+                m = m + 1
+            end do
+            offsets(i) = offsets(i-1)
+            if (m >= 2) offsets(i) = offsets(i) + m
+        end do
+        n = offsets(ns)
+        if (n < 2) return
+        allocate(ratings(n), values(n), frequency(n))
+        k = 0
+        do i = 1, ns
+            if (offsets(i) == offsets(i-1)) cycle
+            do j = 1, nr
+                if (ieee_is_nan(data(i,j))) cycle
+                k = k + 1
+                ratings(k) = data(i,j)
+            end do
+        end do
+        values = ratings
+        call sort_real_ratings(values)
+        nc = 1
+        frequency(1) = 1
+        do i = 2, n
+            if (values(i) == values(nc)) then
+                frequency(nc) = frequency(nc) + 1
+            else
+                nc = nc + 1
+                values(nc) = values(i)
+                frequency(nc) = 1
+            end if
+        end do
+        if (nc < 2) return
+
+        observed = 0.0_dp
+        correction = 0.0_dp
+        if (method == 'ordinal' .or. method == 'interval') then
+            if (method == 'ordinal') then
+                ! Midpoints of the cumulative frequency intervals give exactly
+                ! Krippendorff's ordinal dissimilarity on subtraction.
+                do i = 1, n
+                    ratings(i) = real(find_real_rating(values(:nc), ratings(i)), dp)
+                end do
+                previous = 0
+                do i = 1, nc
+                    values(i) = real(previous, dp) + 0.5_dp*real(frequency(i), dp)
+                    previous = previous + frequency(i)
+                end do
+                do i = 1, n
+                    ratings(i) = values(int(ratings(i)))
+                end do
+            else
+                ! Exact power-of-two rescaling avoids overflow in squared
+                ! differences while retaining differences between close ratings.
+                e = exponent(maxval(abs(values(:nc))))
+                ratings = scale(ratings, -e)
+                values(:nc) = scale(values(:nc), -e)
+            end if
+            ! For any weights w, sum_{i<j} w_i*w_j*(x_i-x_j)^2 =
+            ! sum(w) * sum(w_i*(x_i-weighted_mean)^2). Shift first for stability.
+            origin = values(1)
+            center = sum(real(frequency(:nc), dp)*(values(:nc)-origin))/real(n, dp)
+            expected = real(n, dp)*sum(real(frequency(:nc), dp)*((values(:nc)-origin)-center)**2)
+            do i = 1, ns
+                a = offsets(i-1) + 1
+                b = offsets(i)
+                m = b - a + 1
+                if (m < 2) cycle
+                origin = ratings(a)
+                center = sum(ratings(a:b)-origin)/real(m, dp)
+                pair_sum = real(m, dp)*sum(((ratings(a:b)-origin)-center)**2)
+                call add_disagreement(observed, correction, pair_sum/real(m-1, dp))
+            end do
+        else
+            ! Compact within-subject counts. Clear only the categories touched
+            ! in each row, not all nc categories for every subject.
+            allocate(local(nc), touched(min(nc,nr)))
+            local = 0
+            do i = 1, ns
+                a = offsets(i-1) + 1
+                b = offsets(i)
+                m = b - a + 1
+                if (m < 2) cycle
+                nt = 0
+                do j = a, b
+                    k = find_real_rating(values(:nc), ratings(j))
+                    if (local(k) == 0) then
+                        nt = nt + 1
+                        touched(nt) = k
+                    end if
+                    local(k) = local(k) + 1
+                end do
+                pair_sum = 0.0_dp
+                previous = 0
+                tmp = 0.0_dp
+                do j = 1, nt
+                    a = touched(j)
+                    if (method == 'nominal') then
+                        pair_sum = pair_sum + real(local(a), dp)*real(previous, dp)
+                        previous = previous + local(a)
+                    else
+                        do k = 1, j-1
+                            b = touched(k)
+                            term = real(local(a), dp)*real(local(b), dp)*ratio_distance2(values(a), values(b))
+                            call add_disagreement(pair_sum, tmp, term)
+                        end do
+                    end if
+                end do
+                local(touched(:nt)) = 0
+                call add_disagreement(observed, correction, pair_sum/real(m-1, dp))
+            end do
+            expected = 0.0_dp
+            correction = 0.0_dp
+            previous = 0
+            do i = 1, nc
+                if (method == 'nominal') then
+                    expected = expected + real(frequency(i), dp)*real(previous, dp)
+                    previous = previous + frequency(i)
+                else
+                    do j = 1, i-1
+                        term = real(frequency(i), dp)*real(frequency(j), dp)*ratio_distance2(values(i), values(j))
+                        call add_disagreement(expected, correction, term)
+                    end do
+                end if
+            end do
+        end if
+        if (expected <= 0.0_dp) return
+        alpha = 1.0_dp - (real(n-1, dp)*observed)/expected
+    end function krippendorff_alpha_real
+
+    subroutine add_disagreement(total, correction, term)
+        real(dp), intent(inout) :: total
+        real(dp), intent(inout) :: correction
+        real(dp), intent(in) :: term
+        real(dp) :: adjusted, updated
+
+        adjusted = term - correction
+        updated = total + adjusted
+        correction = (updated - total) - adjusted
+        total = updated
+    end subroutine add_disagreement
+
+    pure function ratio_distance2(x, y) result(d)
+        real(dp), intent(in) :: x
+        real(dp), intent(in) :: y
+        real(dp) :: d, a, b
+
+        a = min(x,y)
+        b = max(x,y)
+        d = 0.0_dp
+        if (b > 0.0_dp) d = (((b-a)/b)/(1.0_dp+a/b))**2
+    end function ratio_distance2
+
+    subroutine sort_real_ratings(a)
+        !! In-place heapsort of validated finite rating values.
+        real(dp), intent(inout) :: a(:)
+        integer :: n, l, ir, i, j
+        real(dp) :: pivot
+
+        n = size(a)
+        if (n <= 1) return
+        l = n/2 + 1
+        ir = n
+        do
+            if (l > 1) then
+                l = l - 1
+                pivot = a(l)
+            else
+                pivot = a(ir)
+                a(ir) = a(1)
+                ir = ir - 1
+                if (ir == 1) then
+                    a(1) = pivot
+                    exit
+                end if
+            end if
+            i = l
+            do while (i <= ir/2)
+                j = 2*i
+                if (j < ir) then
+                    if (a(j) < a(j+1)) j = j + 1
+                end if
+                if (pivot >= a(j)) exit
+                a(i) = a(j)
+                i = j
+            end do
+            a(i) = pivot
+        end do
+    end subroutine sort_real_ratings
+
+    pure integer function find_real_rating(values, x) result(idx)
+        real(dp), intent(in) :: values(:)
+        real(dp), intent(in) :: x
+        integer :: lo, hi, mid
+
+        lo = 1
+        hi = size(values)
+        idx = 0
+        do while (lo <= hi)
+            mid = lo + (hi-lo)/2
+            if (x < values(mid)) then
+                hi = mid - 1
+            else if (x > values(mid)) then
+                lo = mid + 1
+            else
+                idx = mid
+                return
+            end if
+        end do
+    end function find_real_rating
+
 
     function aggregate_raters(data, n_cat) result(out)
         !! Transform ratings (subject,rater) into count-per-category rows.

@@ -69,6 +69,16 @@ module statsmodels_weightstats
     public :: weighted_mean_test, weighted_mean_interval, weighted_mean_tost
     public :: weighted_compare, weighted_compare_interval, weighted_compare_tost
     public :: weighted_paired_tost
+    public :: ztest, zconfint, ztost
+    interface ztest
+        module procedure ztest_vector, ztest_matrix
+    end interface
+    interface zconfint
+        module procedure zconfint_vector, zconfint_matrix
+    end interface
+    interface ztost
+        module procedure ztost_vector, ztost_matrix
+    end interface
 contains
 
     pure integer function alt_code(alternative) result(k)
@@ -599,4 +609,235 @@ contains
         end if
         res=weighted_mean_tost(data1-data2,low,upp,weights)
     end function
+    pure function ztest_vector(x1,x2,value,alternative,usevar,ddof) result(res)
+        !! Standalone statsmodels ztest with arbitrary variance correction ddof.
+        real(dp), intent(in) :: x1(:)
+        real(dp), intent(in), optional :: x2(:)
+        real(dp), intent(in), optional :: value
+        character(len=*), intent(in), optional :: alternative
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_test_result) :: res
+        real(dp) :: a, b, n1, n2, d, scale, m1, m2, v1, v2, se, val
+        real(dp), allocatable :: y(:)
+        integer :: alt
+        character(len=16) :: mode
+        alt=alt_code(alternative)
+        if (alt==99) then
+            res%message='Unknown alternative'; return
+        end if
+        d=1.0_dp; val=0.0_dp; mode='pooled'
+        if (present(ddof)) d=ddof
+        if (present(value)) val=value
+        if (present(usevar)) mode=usevar
+        if (mode/='pooled' .and. mode/='unequal') then
+            res%message='Unknown variance method'; return
+        end if
+        if (.not.all(ieee_is_finite([d,val]))) return
+        if (size(x1)==0 .or. .not.all(ieee_is_finite(x1))) return
+        scale=maxval(abs(x1)); n1=real(size(x1),dp)
+        n2=0.0_dp
+        if (present(x2)) then
+            if (size(x2)==0 .or. .not.all(ieee_is_finite(x2))) return
+            scale=max(scale,maxval(abs(x2))); n2=real(size(x2),dp)
+        end if
+        if (scale<=0.0_dp) then
+            res%message='Zero variance'; return
+        end if
+        y=x1/scale; m1=sum(y)/n1; v1=sum((y-m1)**2)
+        m2=0.0_dp; v2=0.0_dp
+        if (present(x2)) then
+            y=x2/scale; m2=sum(y)/n2; v2=sum((y-m2)**2)
+            if (mode=='pooled') then
+                a=n1+n2-2.0_dp*d
+                if (a<=0.0_dp) return
+                se=sqrt((v1+v2)/a)*sqrt(1.0_dp/n1+1.0_dp/n2)
+            else
+                a=n1-d; b=n2-d
+                if (min(a,b)<=0.0_dp) return
+                se=sqrt(v1/n1/a+v2/n2/b)
+            end if
+        else
+            a=n1-d
+            if (a<=0.0_dp) return
+            se=sqrt(v1/n1/a)
+        end if
+        res%stderr=se*scale
+        res%difference=(m1-m2)*scale
+        if (.not.all(ieee_is_finite([res%stderr,res%difference])) .or. res%stderr<=0.0_dp) then
+            res%message='Zero or nonfinite standard error or difference'; return
+        end if
+        res%statistic=(res%difference-val)/res%stderr
+        if (.not.ieee_is_finite(res%statistic)) then
+            ! Avoid overflow in the unscaled numerator if the statistic is representable.
+            res%statistic=((m1-m2)-val/scale)/se
+        end if
+        if (.not.ieee_is_finite(res%statistic)) return
+        res%pvalue=significance(res%statistic,0.0_dp,alt,.false.)
+        res%status=0; res%message='OK'
+    end function ztest_vector
+
+    pure function zconfint_vector(x1,x2,value,alpha,alternative,usevar,ddof) result(res)
+        !! Upstream standalone zconfint supports pooled variance only.
+        real(dp), intent(in) :: x1(:)
+        real(dp), intent(in), optional :: x2(:)
+        real(dp), intent(in), optional :: value
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_interval_result) :: res
+        type(weighted_test_result) :: t
+        real(dp) :: a, val, q, mu
+        integer :: alt
+        if (present(usevar)) then
+            if (usevar/='pooled') then
+                res%message='Standalone zconfint supports pooled variance only'; return
+            end if
+        end if
+        a=0.05_dp; val=0.0_dp
+        if (present(alpha)) a=alpha
+        if (present(value)) val=value
+        t=ztest_vector(x1,x2,usevar='pooled',ddof=ddof)
+        if (t%status/=0) then
+            res%message=t%message; return
+        end if
+        alt=alt_code(alternative)
+        mu=t%difference-val
+        if (alt==99 .or. .not.all(ieee_is_finite([a,mu]))) return
+        if (a<=0.0_dp .or. a>=1.0_dp) return
+        ! Lower-tail inversion avoids cancellation for small alpha.
+        q=a
+        if (alt==0) q=a*0.5_dp
+        if (q==0.0_dp) return
+        q=-normal_ppf(q)
+        if (.not.ieee_is_finite(q)) return
+        select case(alt)
+        case(0)
+            res%lower=mu-q*t%stderr; res%upper=mu+q*t%stderr
+        case(1)
+            res%lower=mu-q*t%stderr; res%upper=ieee_value(0.0_dp,ieee_positive_inf)
+        case(-1)
+            res%lower=-ieee_value(0.0_dp,ieee_positive_inf); res%upper=mu+q*t%stderr
+        end select
+        res%status=0; res%message='OK'
+    end function zconfint_vector
+
+    pure function ztost_vector(x1,low,upp,x2,usevar,ddof) result(res)
+        real(dp), intent(in) :: x1(:)
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        real(dp), intent(in), optional :: x2(:)
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_tost_result) :: res
+        type(weighted_test_result) :: a,b
+        if (.not.all(ieee_is_finite([low,upp])) .or. low>=upp) then
+            res%message='Expected finite equivalence bounds low < upp'; return
+        end if
+        a=ztest_vector(x1,x2,low,'larger',usevar,ddof)
+        b=ztest_vector(x1,x2,upp,'smaller',usevar,ddof)
+        if (a%status/=0 .or. b%status/=0) then
+            res%message='Invalid sample or TOST calculation'; return
+        end if
+        res%statistic_low=a%statistic; res%statistic_upp=b%statistic
+        res%pvalue_low=a%pvalue; res%pvalue_upp=b%pvalue
+        res%pvalue=max(a%pvalue,b%pvalue)
+        res%status=0; res%message='OK'
+    end function ztost_vector
+
+    pure function ztest_matrix(x1,x2,value,alternative,usevar,ddof) result(res)
+        real(dp), intent(in) :: x1(:,:)
+        real(dp), intent(in), optional :: x2(:,:)
+        real(dp), intent(in), optional :: value
+        character(len=*), intent(in), optional :: alternative
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_test_result), allocatable :: res(:)
+        integer :: n, i, i1, i2
+        n=size(x1,2)
+        allocate(res(0))
+        if (n==0) return
+        if (present(x2)) then
+            if (size(x2,2)==0) return
+            n=max(n,size(x2,2))
+            if (size(x1,2)/=1 .and. size(x1,2)/=n) return
+            if (size(x2,2)/=1 .and. size(x2,2)/=n) return
+        end if
+        deallocate(res); allocate(res(n))
+        do i=1,n
+            i1=min(i,size(x1,2))
+            if (present(x2)) then
+                i2=min(i,size(x2,2))
+                res(i)=ztest_vector(x1(:,i1),x2=x2(:,i2),value=value,alternative=alternative,&
+                    usevar=usevar,ddof=ddof)
+            else
+                res(i)=ztest_vector(x1(:,i1),value=value,alternative=alternative,usevar=usevar,ddof=ddof)
+            end if
+        end do
+    end function ztest_matrix
+
+    pure function zconfint_matrix(x1,x2,value,alpha,alternative,usevar,ddof) result(res)
+        real(dp), intent(in) :: x1(:,:)
+        real(dp), intent(in), optional :: x2(:,:)
+        real(dp), intent(in), optional :: value
+        real(dp), intent(in), optional :: alpha
+        character(len=*), intent(in), optional :: alternative
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_interval_result), allocatable :: res(:)
+        integer :: n, i, i1, i2
+        n=size(x1,2)
+        allocate(res(0))
+        if (n==0) return
+        if (present(x2)) then
+            if (size(x2,2)==0) return
+            n=max(n,size(x2,2))
+            if (size(x1,2)/=1 .and. size(x1,2)/=n) return
+            if (size(x2,2)/=1 .and. size(x2,2)/=n) return
+        end if
+        deallocate(res); allocate(res(n))
+        do i=1,n
+            i1=min(i,size(x1,2))
+            if (present(x2)) then
+                i2=min(i,size(x2,2))
+                res(i)=zconfint_vector(x1(:,i1),x2=x2(:,i2),value=value,alpha=alpha,alternative=alternative,&
+                    usevar=usevar,ddof=ddof)
+            else
+                res(i)=zconfint_vector(x1(:,i1),value=value,alpha=alpha,alternative=alternative,usevar=usevar,ddof=ddof)
+            end if
+        end do
+    end function zconfint_matrix
+
+    pure function ztost_matrix(x1,low,upp,x2,usevar,ddof) result(res)
+        real(dp), intent(in) :: x1(:,:)
+        real(dp), intent(in), optional :: x2(:,:)
+        real(dp), intent(in) :: low
+        real(dp), intent(in) :: upp
+        character(len=*), intent(in), optional :: usevar
+        real(dp), intent(in), optional :: ddof
+        type(weighted_tost_result), allocatable :: res(:)
+        integer :: n, i, i1, i2
+        n=size(x1,2)
+        allocate(res(0))
+        if (n==0) return
+        if (present(x2)) then
+            if (size(x2,2)==0) return
+            n=max(n,size(x2,2))
+            if (size(x1,2)/=1 .and. size(x1,2)/=n) return
+            if (size(x2,2)/=1 .and. size(x2,2)/=n) return
+        end if
+        deallocate(res); allocate(res(n))
+        do i=1,n
+            i1=min(i,size(x1,2))
+            if (present(x2)) then
+                i2=min(i,size(x2,2))
+                res(i)=ztost_vector(x1(:,i1),x2=x2(:,i2),low=low,upp=upp,&
+                    usevar=usevar,ddof=ddof)
+            else
+                res(i)=ztost_vector(x1(:,i1),low=low,upp=upp,usevar=usevar,ddof=ddof)
+            end if
+        end do
+    end function ztost_matrix
+
 end module statsmodels_weightstats
